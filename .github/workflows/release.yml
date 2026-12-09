@@ -1,11 +1,14 @@
-# Pushing a version tag (e.g. git tag -a v1.1 -m v1.1 && git push origin v1.1) runs the offline
-# tests, builds nicsk-<tag>.zip (.github/build-package.sh) and attaches it to the GitHub release of
-# the tag, creating the release if it does not exist yet.
+# Runs the offline tests on every push to main, pull request and version tag. A version tag
+# (e.g. git tag -a v1.1 -m v1.1 && git push origin v1.1) also builds nicsk-<tag>.zip
+# (.github/build-package.sh) and attaches it to the GitHub release of the tag, creating the release
+# if it does not exist yet.
 name: Release
 
 on:
   push:
+    branches: [main]
     tags: ['v*']
+  pull_request:
 
 permissions:
   contents: read
@@ -14,8 +17,10 @@ jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        php: ['7.4', '8.5']
+        # 8.0 is the minimum: metaregistrar/php-epp-client uses union types (its composer.json says ^7.1)
+        php: ['8.0', '8.5']
     steps:
       - uses: actions/checkout@v7
       - uses: shivammathur/setup-php@v2
@@ -39,6 +44,7 @@ jobs:
 
   release:
     needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
