@@ -1,0 +1,37 @@
+<?php
+namespace Metaregistrar\EPP;
+
+class eppCreateContactResponse extends eppResponse {
+    /**
+     * CONTACT CREATE RESPONSES
+     */
+
+    /**
+     *
+     * @return string contact_id
+     */
+    public function getContactId() {
+        return $this->queryPath('/epp:epp/epp:response/epp:resData/contact:creData/contact:id');
+    }
+
+    /**
+     *
+     * @return string create_date
+     */
+    public function getContactCreateDate() {
+        return $this->queryPath('/epp:epp/epp:response/epp:resData/contact:creData/contact:crDate');
+    }
+
+    /**
+     *
+     * @return null|eppContactHandle
+     */
+    public function getContactHandle() {
+        if ($handle = $this->queryPath('/epp:epp/epp:response/epp:resData/contact:creData/contact:id')) {
+            return new eppContactHandle($handle);
+        } else {
+            return null;
+        }
+    }
+
+}

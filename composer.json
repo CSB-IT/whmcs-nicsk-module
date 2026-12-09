@@ -1,0 +1,33 @@
+{
+    "name": "csb-it/whmcs-nicsk-module",
+    "description": "WHMCS registrar module for .sk domains via the SK-NIC EPP registry",
+    "type": "project",
+    "license": "GPL-3.0-or-later",
+    "require": {
+        "php": ">=7.4",
+        "metaregistrar/php-epp-client": "^1.0.16"
+    },
+    "autoload": {
+        "psr-4": {
+            "NicSk\\": "lib/NicSk/"
+        },
+        "files": [
+            "vendor-scoped/autoload.php"
+        ],
+        "exclude-from-classmap": [
+            "vendor/metaregistrar/"
+        ]
+    },
+    "config": {
+        "optimize-autoloader": true,
+        "autoloader-suffix": "NicSk"
+    },
+    "scripts": {
+        "post-install-cmd": [
+            "@php bin/scope-vendor.php"
+        ],
+        "post-update-cmd": [
+            "@php bin/scope-vendor.php"
+        ]
+    }
+}

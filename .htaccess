@@ -1,0 +1,17 @@
+# Nothing in the module directory is meant for the web except the WHMCS admin logo: PHP files run
+# only through WHMCS (or the CLI), and docs/, bin/, tests/, certs/, vendor/, lang/ and the rest must
+# not be fetched or executed directly. The subfolders keep their own deny-all files as well.
+<IfModule mod_authz_core.c>
+    Require all denied
+    <Files "logo.png">
+        Require all granted
+    </Files>
+</IfModule>
+<IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+    <Files "logo.png">
+        Order deny,allow
+        Allow from all
+    </Files>
+</IfModule>

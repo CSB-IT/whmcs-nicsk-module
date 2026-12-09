@@ -1,0 +1,26 @@
+{
+    "name": "metaregistrar/php-epp-client",
+    "type": "library",
+    "description": "Object-oriented PHP EPP Client",
+    "keywords": ["xml","epp","domains"],
+    "homepage": "https://github.com/metaregistrar/php-epp-client",
+    "license": "MIT",
+    "authors": [
+        {
+            "name": "Ewout de Graaf",
+            "email": "ewout@metaregistrar.com"
+        }
+    ],
+    "require": {
+        "php": "^7.1|^8.0",
+        "ext-dom": "*",
+        "ext-libxml": "*",
+        "ext-mbstring": "*"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^8.5.51"
+    },
+    "autoload": {
+        "classmap" : [ "Protocols/", "Registries/" ]
+    }
+}

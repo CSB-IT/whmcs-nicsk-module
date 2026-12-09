@@ -1,0 +1,8 @@
+# The module documentation is for developers, not for the web: deny all HTTP access.
+<IfModule mod_authz_core.c>
+    Require all denied
+</IfModule>
+<IfModule !mod_authz_core.c>
+    Order allow,deny
+    Deny from all
+</IfModule>

@@ -1,0 +1,64 @@
+# Pushing a version tag (e.g. git tag -a v1.1 -m v1.1 && git push origin v1.1) runs the offline
+# tests, builds nicsk-<tag>.zip (.github/build-package.sh) and attaches it to the GitHub release of
+# the tag, creating the release if it does not exist yet.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        php: ['7.4', '8.5']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          coverage: none
+          tools: none
+      - name: Offline tests
+        run: |
+          php tests/parse-test.php
+          php tests/module-test.php
+          php tests/sync-test.php
+          php tests/tls-test.php
+      - name: vendor-scoped/ is generated from vendor/
+        if: matrix.php == '8.5'
+        run: |
+          php bin/scope-vendor.php
+          git status --porcelain -- vendor-scoped
+          git diff --exit-code -- vendor-scoped
+          test -z "$(git status --porcelain -- vendor-scoped)"
+
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          coverage: none
+          tools: none
+      - name: Build package
+        run: .github/build-package.sh "$GITHUB_REF_NAME"
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          zip="dist/nicsk-$TAG.zip"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$zip" --clobber
+          else
+            gh release create "$TAG" "$zip" --verify-tag --title "$TAG" --generate-notes
+          fi
