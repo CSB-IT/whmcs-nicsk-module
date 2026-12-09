@@ -261,11 +261,7 @@ $GLOBALS['modulelog'] = [];
 $fake = new class(['username' => 'u', 'password' => 'S3cret!', 'hostname' => 'ssl://epp.ote.sk-nic.sk']) extends NicSk\Epp\Client {
     public function logPublic($a, $b, $c)
     {
-        $log = new ReflectionMethod(NicSk\Epp\Client::class, 'log');
-        if (PHP_VERSION_ID < 80100) {
-            $log->setAccessible(true); // needed before 8.1, deprecated since 8.5
-        }
-        $log->invoke($this, $a, $b, $c);
+        (new ReflectionMethod(NicSk\Epp\Client::class, 'log'))->invoke($this, $a, $b, $c);
     }
 };
 $fake->logPublic('eppUpdateDomainRequest', '<domain:authInfo><domain:pw><![CDATA[Ab1#cd]]></domain:pw></domain:authInfo>', '<contact:pw>Q&amp;w9</contact:pw>');

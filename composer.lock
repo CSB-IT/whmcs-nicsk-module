@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "a25fe61f99c673d5d8ffdf49f2f082cb",
+    "content-hash": "51fe216405c095566fa4c85d7571813a",
     "packages": [
         {
             "name": "metaregistrar/php-epp-client",
@@ -67,7 +67,7 @@
     "prefer-stable": false,
     "prefer-lowest": false,
     "platform": {
-        "php": ">=8.0"
+        "php": ">=8.2"
     },
     "platform-dev": {},
     "plugin-api-version": "2.9.0"

@@ -14,7 +14,7 @@ certificate, the module architecture and testing.
 
 ## Install
 
-Requires PHP 8.0 or later (metaregistrar/php-epp-client 1.0.16 uses PHP 8 syntax).
+Requires PHP 8.2 or later, as WHMCS itself: 8.2 or 8.3 for WHMCS 8.13, 8.3 or 8.4 for WHMCS 9.
 
 1. Unpack `nicsk-<version>.zip` from the GitHub release into `[WHMCS]/modules/registrars/`
    (it creates `nicsk/`). From a checkout instead: copy the directory (with `vendor/` and
