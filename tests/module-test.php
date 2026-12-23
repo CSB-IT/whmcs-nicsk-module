@@ -432,7 +432,7 @@ $c = $fresh();
 $c->addContact('WH-X', cdata('Jan', 'Novak', 'i1@example.com'), pers());
 $c->domains['example.sk'] = ['registrant' => 'WH-X', 'contacts' => [], 'clID' => 'OTHER-REG', 'exDate' => '2027-01-10'];
 $r = nicsk_Sync($base);
-$check('I right Registrar ID, transferred away with our registrant -> error that says so', !isset($r['transferredAway']) && strpos($r['error'] ?? '', 'was transferred away. Set its status') !== false, json_encode($r));
+$check('I right Registrar ID, transferred away with our registrant -> transferred away', $r === ['transferredAway' => true], json_encode($r));
 $c = $fresh();
 $c->domains['example.sk'] = ['registrant' => 'A', 'contacts' => [], 'clID' => 'pru-1', 'exDate' => '2027-01-10'];
 $check('I active (clID case-insensitive)', nicsk_Sync($base) === ['active' => true, 'expirydate' => '2027-01-10']);

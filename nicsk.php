@@ -536,16 +536,13 @@ function nicsk_Sync($params)
 
         if (!$client->isOurs($info->getDomainClientId())) {
             // The gaining registrar replaces the registrant contact. While it is still ours, a wrong
-            // Registrar ID setting is as likely, and that would mark every domain as transferred away. The
-            // registrar of the contact tells the two apart for the admin; the status is left to them.
+            // Registrar ID setting is as likely, and that would mark every domain as transferred away. A
+            // contact that SK-NIC lists under the set Registrar ID proves the setting right.
             $sponsor = nicsk_ourContactSponsor($client, trim((string) $info->getDomainRegistrant()));
-            if ($sponsor !== null) {
-                $registrar = trim((string) $info->getDomainClientId());
-                return ['error' => 'SK-NIC names ' . $registrar . ' as the registrar of ' . $domain . ', the module is set to '
-                    . $client->getRegistrarId() . ', but the registrant is still our contact'
-                    . ($sponsor === '' || strcasecmp($sponsor, $registrar) === 0
-                        ? ': check the Registrar ID setting, and if it is right, whether the domain was transferred away.'
-                        : ' (registrar ' . $sponsor . '): the domain was transferred away. Set its status to Transferred Away in WHMCS.')];
+            if ($sponsor !== null && !$client->isOurs($sponsor)) {
+                return ['error' => 'SK-NIC names ' . trim((string) $info->getDomainClientId()) . ' as the registrar of ' . $domain . ', the module is set to '
+                    . $client->getRegistrarId() . ', but the registrant is still our contact' . ($sponsor !== '' ? ' (registrar ' . $sponsor . ')' : '')
+                    . ': check the Registrar ID setting, and if it is right, whether the domain was transferred away.'];
             }
             return ['transferredAway' => true];
         }

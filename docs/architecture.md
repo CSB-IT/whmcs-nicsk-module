@@ -163,8 +163,8 @@ sent is therefore decided per role, and checked completely before the first chan
   domain that another live row or client holds.
 - **Sync**: only a `domain:info` naming another registrar marks a domain as transferred away; a 2201
   refusal is reported as an error, and so is another registrar's ID while the registrant is still our
-  contact (a wrong *Registrar ID* setting would otherwise mark every domain); the message tells from the
-  contact's registrar whether the setting is wrong or the domain really left, and the status is then set by hand.
+  contact, unless SK-NIC lists that contact under the set *Registrar ID*, which proves the setting right
+  (a wrong one would otherwise mark every domain).
 - **Web access**: deny-all `.htaccess` in the module root (only `logo.png` is served) and in each
   subfolder; [nginx.conf](nginx.conf) for nginx. The TLS key belongs outside the web root.
 
@@ -182,7 +182,7 @@ sent is therefore decided per role, and checked completely before the first chan
 | SaveContactDetails | address, phone, email: `contact:update` of this client's contacts only; another name, organisation or identifier, or a contact that is not this client's alone: another contact and `domain:update`, see *Saving contact details* |
 | GetEPPCode | sets a new random authInfo with `domain:update` and returns it |
 | RequestDelete | `domain:delete` |
-| Sync | `domain:info`: another registrar's clID → transferred away (an error instead if the registrant is still our contact, or on a 2201 refusal); contacts recorded for another client are marked shared; `pendingDelete`/redemption → expired; else active + expiry date |
+| Sync | `domain:info`: another registrar's clID → transferred away (an error instead on a 2201 refusal, or if the registrant is our contact but not under the set *Registrar ID*); contacts recorded for another client are marked shared; `pendingDelete`/redemption → expired; else active + expiry date |
 | TransferSync | `domain:info`: ours → completed (an error if another live WHMCS row or client holds the domain); first `clientTransferProhibited` added if missing and registrant/admin/tech replaced with a contact of the domain's client unless the registrant already is one (failures only logged). The registrant data come from the params, or from WHMCS (`GetClientsDetails`, `tbldomainsadditionalfields`) when the params have only the domain fields; `pendingTransfer` → no change; else failed |
 | GetDomainInformation | nameservers, expiry, lock, restorable flag |
 | CheckAvailability | `domain:check` for `.sk` and `.org.sk`; `Blocked` → reserved |
