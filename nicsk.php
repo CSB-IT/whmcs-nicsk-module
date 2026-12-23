@@ -178,13 +178,20 @@ function nicsk_TransferDomain($params)
         // 1000: executed at once, finished here. 1001 (what SK-NIC answers: server-approved, done
         // within a minute): TransferSync finishes it once the domain is ours.
         $info = null;
+        $requestedAt = time();
         try {
             $response = $client->domainTransfer($domain, $authInfo, (int) ($params['regperiod'] ?? 1));
             $completed = (int) $response->getResultCode() === 1000;
         } catch (\Exception $e) {
             // The request may have been executed all the same: its answer, or that of an earlier try, was lost.
-            $info = nicsk_transferDoneAnyway($client, $domain, $params, $e);
+            $info = nicsk_transferDoneAnyway($client, $domain, $authInfo, $params, $e, $requestedAt);
             if (!$info) {
+                if (Client::isTransportError($e)) {
+                    logActivity('nicsk TransferDomain ' . $domain . ': ' . $e->getMessage());
+                    throw new NicSkNotice('No answer from SK-NIC to the transfer request of ' . $domain . '. Check it at SK-NIC: if it is pending'
+                        . ' transfer to us or ours already, set the domain to Pending Transfer in WHMCS and the transfer sync finishes it; a repeated'
+                        . ' request may be refused for its auth code then. Otherwise request the transfer again.', 0, $e);
+                }
                 throw $e;
             }
             $completed = $client->isOurs($info->getDomainClientId());
@@ -225,25 +232,36 @@ function nicsk_RenewDomain($params)
         }
 
         // Checked after the restore, on the date it left: a restore whose renewal failed is renewed by
-        // the retry, a renewal whose answer was lost is not sent (and charged) again.
+        // the retry, a renewal whose answer was lost is not sent (and charged) again. A date that has passed
+        // is not that of a lost renewal: a domain in redemption expired weeks ago, a renewal adds a year.
         $expiry = nicsk_date($info->getDomainExpirationDate());
         $years = max(1, min(10, (int) $params['regperiod']));
-        $stored = (string) Capsule::table('tbldomains')->where('id', (int) ($params['domainid'] ?? 0))->value('expirydate');
-        if (nicsk_alreadyRenewed($expiry, $stored, $years)) {
-            throw new RuntimeException('No renewal was sent: ' . $domain . ' already expires on ' . $expiry . ' at SK-NIC, but on '
+        $domainId = (int) ($params['domainid'] ?? 0);
+        $stored = (string) Capsule::table('tbldomains')->where('id', $domainId)->value('expirydate');
+        $inFuture = $expiry > gmdate('Y-m-d');
+        if ($inFuture && nicsk_alreadyRenewed($expiry, $stored, $years)) {
+            throw new NicSkNotice('No renewal was sent: ' . $domain . ' already expires on ' . $expiry . ' at SK-NIC, but on '
                 . substr($stored, 0, 10) . ' in WHMCS, so this ' . $years . '-year renewal was probably done earlier and its answer lost.'
-                . ' Synchronise the domain (Sync) instead of retrying; renewing again after that adds and charges further years.');
+                . ' Correct the expiry date in WHMCS instead of retrying (the domain sync does it if the domain is Active);'
+                . ' renewing again after that adds and charges further years.');
+        }
+        // Said once: whoever runs it again after this wants a further renewal.
+        if ($inFuture && nicsk_lostRenewalDone($domainId, $expiry)) {
+            nicsk_setLostRenewal($domainId, null);
+            throw new NicSkNotice('No renewal was sent: ' . $domain . ' expires on ' . $expiry . ' at SK-NIC, so its earlier'
+                . ' renewal that got no answer was done (or it was renewed at the registry since). Run the renewal again only to add and be charged for further years.');
         }
 
         try {
             $client->domainRenew($domain, $expiry, $years);
         } catch (\Exception $e) {
-            if (!nicsk_renewedAnyway($client, $domain, $expiry, $years, $e)) {
+            if (!nicsk_renewedAnyway($client, $domainId, $domain, $expiry, $years, $e)) {
                 throw $e;
             }
             logActivity('nicsk RenewDomain ' . $domain . ': ' . $e->getMessage()
                 . ' The expiry date at SK-NIC has moved, so the renewal counts as done.');
         }
+        nicsk_setLostRenewal($domainId, null);
 
         return ['success' => true];
     } catch (\Exception $e) {
@@ -596,6 +614,13 @@ function nicsk_TransferSync($params)
 
         if ($info->hasStatus('pendingTransfer')) {
             return [];
+        }
+
+        // WHMCS cancels the domain on 'failed' and tells the client so: not when it was transferred just now,
+        // but not to the registrar id the module has.
+        if (nicsk_transferredSince($info, time() - NICSK_TRANSFER_RETRY_DAYS * 86400)) {
+            return ['error' => $domain . ' was transferred on ' . nicsk_date($info->getDomainTransferDate()) . ' to ' . trim((string) $info->getDomainClientId())
+                . ' at SK-NIC, the module is set to ' . $client->getRegistrarId() . ': check the Registrar ID setting, and if it is right, whether another registrar has got the domain.'];
         }
 
         return [

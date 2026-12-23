@@ -6,6 +6,7 @@
   WHMCS asks. There are no local mirror tables of domains or statuses.
 - **One local table:** `mod_nicsk_contacts` remembers the contacts the module created or synced, so a
   new registration for the same registrant reuses the existing contact instead of creating another.
+  A renewal that got no answer is also noted for 30 days (`nicskLostRenewal` in WHMCS's `tbldomains_extra`).
 - **`vendor/` is never patched.** Problems in metaregistrar/php-epp-client are fixed by subclasses in
   `lib/NicSk/Epp/` (see below), so `composer update` is safe.
 - **Own namespace for the library.** All WHMCS modules share one PHP process, and Metaregistrar's
@@ -150,7 +151,8 @@ sent is therefore decided per role, and checked completely before the first chan
   code, DNSSEC) first check that the WHMCS row is this module's, Active, and the newest live row of
   its name (`nicsk_assertClientMayManage()`). Only the admin area (`ADMINAREA`) and the command line are
   exempt; an environment that is not recognised (e.g. the WHMCS API) is checked like the client
-  area. Child nameservers must be under the domain (`nicsk_childNameserver()`). Clients see registry answers and validation messages, but connection
+  area. Child nameservers must be under the domain (`nicsk_childNameserver()`). Clients see registry answers, validation
+  messages and the warnings against repeating a renewal (`NicSkNotice`), but connection
   or configuration errors only as a generic message (details in the activity log, `nicsk_error()`).
 - **DNSSEC page**: POST + `check_token()` for every change, strict DS validation, records removed
   by value, every template variable escaped, the confirmation text JSON-encoded.
@@ -159,7 +161,9 @@ sent is therefore decided per role, and checked completely before the first chan
 - **Transfer**: a failed request counts as success only if the domain is pending or ours afterwards, no
   other WHMCS row or client holds it (not even a Pending or Expired one), and the auth code was not refused; a
   domain of ours must also have a transfer date in the last 7 days, whatever the error was, so a domain
-  already with us cannot be ordered away. TransferSync does not take over a
+  already with us cannot be ordered away. After a transport error or a refused login nobody has checked the auth code: a
+  domain of ours must then have been transferred since the request (SK-NIC changes the code when the
+  transfer completes). For a pending transfer a `domain:info` with the code checks it. TransferSync does not take over a
   domain that another live row or client holds.
 - **Sync**: only a `domain:info` naming another registrar marks a domain as transferred away; a 2201
   refusal is reported as an error, and so is another registrar's ID while the registrant is still our
@@ -173,8 +177,8 @@ sent is therefore decided per role, and checked completely before the first chan
 | Function | EPP |
 |---|---|
 | RegisterDomain | host check/create for out-of-zone NS, contact reuse/create, `domain:create` (with DS if given). Guards against WHMCS calling it twice in one request; on 2302 it succeeds only if the domain is ours, its registrant is the contact just chosen for this client, it was created in the last 30 minutes, and no other WHMCS domain row or client holds it – else "already registered". Then `domain:update` adds `clientTransferProhibited` (failure only logged) |
-| TransferDomain | `domain:transfer op=request` with the EPP code and a period (required, 1 year by default); the registrant's legal form is checked first. SK-NIC answers 1001 (server-approved, done within a minute), so TransferSync usually finishes it; on a 1000 answer it is finished at once (see TransferSync). After an error one `domain:info`: ours or `pendingTransfer` → success, see *Security measures* |
-| RenewDomain | `domain:info` for the expiry date; `rgp:restore` first if in redemption; `domain:renew`, unless the registry expiry date (after a restore) is already the requested years later than `tbldomains.expirydate` (14 days tolerance): then an earlier renewal was executed and its answer lost, and the error asks for a Sync instead of charging again. If `domain:renew` itself gets no answer, one `domain:info` follows at once: a moved expiry date is a success, anything else an error that asks to check the date before retrying |
+| TransferDomain | `domain:transfer op=request` with the EPP code and a period (required, 1 year by default); the registrant's legal form is checked first. SK-NIC answers 1001 (server-approved, done within a minute), so TransferSync usually finishes it; on a 1000 answer it is finished at once (see TransferSync). After an error `domain:info`: ours or `pendingTransfer` → success, see *Security measures*; if there was no answer and it cannot tell, the error says how to finish it by hand (*Pending Transfer* in WHMCS) |
+| RenewDomain | `domain:info` for the expiry date; `rgp:restore` first if in redemption; `domain:renew`, unless the registry expiry date (after a restore) is already the requested years later than `tbldomains.expirydate` (14 days tolerance) and still in the future: then an earlier renewal was executed and its answer lost, and the error asks to correct the WHMCS date instead of charging again. If `domain:renew` itself gets no answer, one `domain:info` follows at once: a moved expiry date is a success, anything else an error that asks to check the date before retrying. That renewal is remembered for 30 days: if the registry date has moved by then, the first retry sends nothing and says so, even after the domain sync has moved the WHMCS date (WHMCS keeps the failed renewal in its module queue) |
 | Get/SaveNameservers | `domain:info`, then add/remove the difference; missing hosts created |
 | Register/Modify/DeleteNameserver | `host:create` / `host:update` / `host:delete`, only for hosts under the domain |
 | Get/SaveRegistrarLock | `clientTransferProhibited` |
@@ -183,7 +187,7 @@ sent is therefore decided per role, and checked completely before the first chan
 | GetEPPCode | sets a new random authInfo with `domain:update` and returns it |
 | RequestDelete | `domain:delete` |
 | Sync | `domain:info`: another registrar's clID → transferred away (an error instead on a 2201 refusal, or if the registrant is our contact but not under the set *Registrar ID*); contacts recorded for another client are marked shared; `pendingDelete`/redemption → expired; else active + expiry date |
-| TransferSync | `domain:info`: ours → completed (an error if another live WHMCS row or client holds the domain); first `clientTransferProhibited` added if missing and registrant/admin/tech replaced with a contact of the domain's client unless the registrant already is one (failures only logged). The registrant data come from the params, or from WHMCS (`GetClientsDetails`, `tbldomainsadditionalfields`) when the params have only the domain fields; `pendingTransfer` → no change; else failed |
+| TransferSync | `domain:info`: ours → completed (an error if another live WHMCS row or client holds the domain); first `clientTransferProhibited` added if missing and registrant/admin/tech replaced with a contact of the domain's client unless the registrant already is one (failures only logged). The registrant data come from the params, or from WHMCS (`GetClientsDetails`, HTML-decoded, or the order's registrant contact; `tbldomainsadditionalfields`) when the params have only the domain fields, as from the WHMCS cron; `pendingTransfer` → no change; transferred in the last 7 days, but not to the set *Registrar ID* → an error; else failed (WHMCS then cancels the domain and tells the client) |
 | GetDomainInformation | nameservers, expiry, lock, restorable flag |
 | CheckAvailability | `domain:check` for `.sk` and `.org.sk`; `Blocked` → reserved |
 | dnssec (client area) | `domain:info` DS list; secDNS add/remove (a record is removed by its values) |
@@ -200,6 +204,7 @@ sent is therefore decided per role, and checked completely before the first chan
 | contact:update writes `chg` before `add`/`rem` (wrong order if both are present) | the module only sends `chg` |
 | contact:update sends one postalInfo form; SK-NIC keeps the other one unchanged | `UpdateContactRequest` sends the same data as `int` and `loc`; `InfoContactResponse` reads `loc` first |
 | `writeandread()` reads 5 more times after a timeout (6 × 30 s), and a late answer stays on the connection for the next command | `setRetry(0)`, connection closed without logout after a transport failure (`Client::drop()`) |
+| an answer that is not XML ends in a TypeError when other code has turned on `libxml_use_internal_errors()`; otherwise the library's error handler stays installed | `Connection::writeandread()` throws an `eppException` and restores the error handler |
 | random authInfo helpers often lack symbols; SK-NIC requires one | `Client::randomPassword()` always includes one of `#%+-=@_.:` |
 | `contact:pc` and `contact:email` are not escaped (a `&` creates an entity reference) | postcode limited to letters, digits, space, `-`; email validated |
 | `connect()` sets `verify_peer` to false whenever a client certificate is set (`isset(false)` is true), so the server certificate is never verified | `Connection::connect()` creates the TLS context itself: `verify_peer`, `verify_peer_name`, TLS 1.2+ |

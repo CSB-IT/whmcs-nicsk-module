@@ -123,7 +123,10 @@ Optional; the module does not create them yet, but `InfoDomainResponse::getAuxCo
 - Contacts: registrant, admin, tech (`billing` is not used by the module).
 - **Transfer** with the authInfo: SK-NIC answers 1001 (pending), `transfer op=query` shows
   `serverApproved` at once, and the domain moves to the gainer within a minute (OT&E, 2026-11-21);
-  until then `domain:info` shows `pendingTransfer` and the old sponsor. It **adds one year** to the expiry date and is charged at the renewal price. The period is
+  until then `domain:info` shows `pendingTransfer` and the old sponsor. SK-NIC **changes the authInfo** when
+  the transfer completes: the code used for it is then refused with 2202, on `domain:info` and on a
+  repeated transfer; during `pendingTransfer` it is still valid, and a second request answers 2300
+  (OT&E, 2026-12-23). It **adds one year** to the expiry date and is charged at the renewal price. The period is
   required: without `domain:period` SK-NIC answers 2004 "Minimum transfer renewal period for this
   suffix is 1 years" (OT&E, 2026-11-21); the module sends the WHMCS registration period (1 year by
   default). A domain with `clientTransferProhibited` is refused with 2304. SK-NIC asks the gaining registrar to replace the contacts afterwards, which the module does.
@@ -132,7 +135,7 @@ Optional; the module does not create them yet, but `InfoDomainResponse::getAuxCo
   (`domain:create` has no status element).
 - **Deletion and restore (rgp-1.0):** a deleted domain shows `serverHold`, `pendingDelete` and rgp
   `redemptionPeriod`; `rgp:restore op="request"` brings it back to `ok` at once, no restore report
-  is needed (OT&E, 2026-11-15). After redemption: `pendingDelete`,
+  is needed (OT&E, 2026-11-15). The expiry date stays the same (OT&E, 2026-12-23). After redemption: `pendingDelete`,
   then the name is released.
 - **DNSSEC (secDNS-1.1):** DS data interface only (`keyTag`, `alg`, `digestType`, `digest`). The
   module accepts algorithms 8, 10, 13, 14, 15, 16 and digest types 2 (SHA-256) and 4 (SHA-384).
@@ -168,6 +171,7 @@ The queue can be switched on or off per account in the Registrar Console. SK-NIC
 |---|---|---|
 | 1000 / 1001 | success / pending | success |
 | 2201 | authorization error | contact not ours: skipped on update, replaced on takeover; on domain:info in Sync: reported as an error, not as a transfer |
+| 2202 | wrong authInfo, also on `domain:info` of our own domain | the transfer is refused; never taken for a lost answer |
 | 2302 | object exists | new contact ID retried (3×); on domain create: success only if the domain is ours, has this order's registrant, was created in the last 30 minutes and no other WHMCS row holds it |
 | 2303 | object does not exist | `sync-contacts --prune` deletes the local row |
 | 25xx | server closes the connection | reconnect before the next command |

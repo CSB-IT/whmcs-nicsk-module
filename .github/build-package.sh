@@ -36,7 +36,7 @@ module="$work/whmcs/modules/registrars/nicsk"
 mkdir -p "$work/whmcs/modules/registrars"
 unzip -q "$zip" -d "$work/whmcs/modules/registrars"
 git archive --format=tar "$ref" tests | tar -x -C "$module"
-for test in parse-test module-test sync-test tls-test; do
+for test in parse-test module-test sync-test lang-test tls-test; do
     php "$module/tests/$test.php"
 done
 

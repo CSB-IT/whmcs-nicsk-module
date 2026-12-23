@@ -33,6 +33,7 @@ jobs:
           php tests/parse-test.php
           php tests/module-test.php
           php tests/sync-test.php
+          php tests/lang-test.php
           php tests/tls-test.php
       - name: vendor-scoped/ is generated from vendor/
         if: matrix.php == '8.4'

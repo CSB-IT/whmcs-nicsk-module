@@ -6,6 +6,7 @@
 php tests/parse-test.php
 php tests/module-test.php
 php tests/sync-test.php
+php tests/lang-test.php
 php tests/tls-test.php
 ```
 
@@ -32,6 +33,9 @@ php tests/tls-test.php
 - `sync-test.php` runs `bin/sync-contacts.php` in a temporary WHMCS tree with a fake `init.php`:
   a contact of one client (or of unknown owner so far) is stored with it, a contact on the domains of
   two clients (or recorded for another client) as shared (`0`), the registrar tech contact not at all.
+- `lang-test.php` checks the language files: the same keys and placeholders in each, no empty text, no
+  output, every key of `dnssec.tpl`, `additionaldomainfields.inc.php` and `nicsk_lang()` exists, and the
+  built-in fallbacks are the English texts.
 - `tls-test.php` starts `openssl s_server` on localhost with a throwaway self-signed certificate:
   the module's `Connection` (set up as `Client` does) and `Client` itself refuse it, the upstream
   context after `enableCertification(..., false)` accepts it, the module's `Connection` accepts it
@@ -39,8 +43,9 @@ php tests/tls-test.php
   With the `Connection.php` from before the fix the first check fails. It contacts nothing but
   localhost and prints `SKIP` without `openssl`.
 
-The tests are CLI-only, and `tests/` carries a deny-all `.htaccess`. Results: all four passed on
-2026-11-15 (PHP 8.5, metaregistrar 1.0.16).
+The tests are CLI-only, and `tests/` carries a deny-all `.htaccess`. `tls-test.php` fails on a PHP
+version for which the EPP library prints deprecation messages (8.6) unless `display_errors` is off in
+php.ini (`-d` does not reach its child process).
 
 ## 2. OT&E smoke test (no WHMCS)
 
@@ -126,7 +131,9 @@ In a development WHMCS with the module in *Test environment* mode:
 - [ ] renew; renew a domain in redemption
 - [ ] transfer in from a second OT&E account; contacts replaced and registrar lock on afterwards
 - [ ] client area DNSSEC page: add and remove a DS record; the delete confirmation shows the translated text
-- [ ] domain sync and transfer sync cron
+- [ ] domain sync and transfer sync cron; a transfer order with another contact as the registrant, and client data
+      with an apostrophe or `&`: the new registrant contact has the right data
+- [ ] cut the connection during a renewal, run the domain sync, retry it in the module queue: not charged again
 - [ ] `bin/sync-contacts.php --dry-run`, then a real run (owners recorded, shared contacts listed), `--fill-fields`, `--prune`
 
 Every EPP command is in *Utilities → Logs → Module Log*.

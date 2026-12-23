@@ -67,4 +67,5 @@ namespace {
     function logModuleCall(...$a) { $GLOBALS['modulelog'][] = $a; }
     function decrypt($v) { return $v; }
     function localAPI($cmd, $args = []) { $GLOBALS['localapicalls'][] = [$cmd, $args]; return $GLOBALS['localapi'][$cmd][$args['clientid'] ?? ''] ?? ['result' => 'error', 'message' => 'Client Not Found']; }
+    function getClientsDetails($userid = '', $contactid = '') { return $GLOBALS['clientsdetails']["$userid:$contactid"]; }
 }

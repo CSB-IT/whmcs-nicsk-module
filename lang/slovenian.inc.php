@@ -27,5 +27,5 @@ $_LANG['nicsk_dnssec_err_digesttype'] = "Vrsta povzetka ni podprta.";
 $_LANG['nicsk_dnssec_err_digest'] = "Povzetek mora biti šestnajstiški niz dolžine, ki jo zahteva njegova vrsta.";
 $_LANG['nicsk_dnssec_err_notfound'] = "Zapis DS ni bil najden.";
 
-$_LANG['nicsk_error_generic'] = "Do registra domene ni bilo mogoče vzpostaviti povezave. Poskusite kasneje.";
+$_LANG['nicsk_error_generic'] = "Do registra domene ni bilo mogoče vzpostaviti povezave. Poskusi znova pozneje.";
 $_LANG['nicsk_error_notmanageable'] = "Te domene trenutno ni mogoče upravljati.";

@@ -36,7 +36,8 @@ Requires PHP 8.2 or later, as WHMCS itself: 8.2 or 8.3 for WHMCS 8.13, 8.3 or 8.
    include ROOTDIR . '/modules/registrars/nicsk/additionaldomainfields.inc.php';
    ```
 5. Language strings: include `lang/<language>.inc.php` from `[WHMCS]/lang/overrides/<language>.php`
-   (english, hungarian, german, slovenian).
+   (english, hungarian, german, slovenian). Each language needs its own include: WHMCS does not fall
+   back to the override of another language, and the module then shows its built-in English texts.
 6. Web access: the module folder carries a deny-all `.htaccess` for Apache (only `logo.png` is
    served), and `docs/`, `bin/`, `certs/` and `tests/` their own. On nginx, include
    [docs/nginx.conf](docs/nginx.conf) in the WHMCS `server { }` block (it blocks the whole module
@@ -78,7 +79,7 @@ company ID, birth date) first.
   `NICSK_OTE_CERT`/`NICSK_OTE_KEY` the client certificate. See [docs/testing.md](docs/testing.md).
 
 Offline tests (no network, no WHMCS): `php tests/parse-test.php`, `tests/module-test.php`,
-`tests/sync-test.php`, and `tests/tls-test.php` (server certificate check against a local
+`tests/sync-test.php`, `tests/lang-test.php` (language files), and `tests/tls-test.php` (server certificate check against a local
 `openssl s_server`).
 
 ## Workarounds for upstream metaregistrar issues

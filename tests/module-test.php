@@ -57,6 +57,16 @@ if ($mode === '--clientarea') {
     $r = nicsk_SaveContactDetails($base + ['contactdetails' => []]);
     $check('M other registrar module -> refused', ($r['error'] ?? '') === 'This domain cannot be managed now.', json_encode($r));
     Capsule::$data['tbldomains'][0]['registrar'] = 'nicsk';
+    // The renewal warnings are not replaced by "Please try again later"
+    $stored = (gmdate('Y') + 1) . '-01-10';
+    $c->domains['example.sk']['exDate'] = Capsule::$data['tbldomains'][0]['expirydate'] = $stored;
+    $c->renewError = new RuntimeException('Could not connect to ssl://host with /path/client.key');
+    $r = nicsk_RenewDomain($base);
+    $check('M no answer to a renewal -> the warning, without the connection details', strpos($r['error'] ?? '', 'before retrying') !== false && strpos($r['error'], '/path') === false, json_encode($r));
+    $c->domains['example.sk']['exDate'] = (gmdate('Y') + 2) . '-01-10';
+    $r = nicsk_RenewDomain($base);
+    $check('M already renewed -> the warning', strpos($r['error'] ?? '', 'Correct the expiry date in WHMCS') !== false, json_encode($r));
+    $check('M other failures stay generic', strpos(nicsk_error(new RuntimeException('secret path'))['error'], 'secret') === false);
     $r = nicsk_RegisterNameserver($base + ['nameserver' => 'ns1.victim.sk', 'ipaddress' => '192.0.2.1']);
     $check('M child nameserver outside the domain -> refused', isset($r['error']) && !$only($c->calls, 'hcreate'), json_encode([$r, $c->calls]));
     $r = nicsk_RegisterNameserver($base + ['nameserver' => 'NS1.Example.sk.', 'ipaddress' => '192.0.2.1']);
@@ -319,6 +329,31 @@ $new = $c->contacts[$d['registrant']] ?? [];
 $check('T2 domain-only params -> data from WHMCS, contacts replaced', ($r['completed'] ?? false) && $isNewOf($d['registrant'], 5) && ($new['name'] ?? '') === 'Eva Malá'
     && ($new['city'] ?? '') === 'Žilina' && ($new['voice'] ?? '') === '+421.905111222' && ($new['ident'] ?? '') === '1975-03-04' && $d['status'] === ['clientTransferProhibited'], json_encode([$r, $d, $new, $c->calls]));
 
+// T2b: WHMCS stores client data HTML-encoded and decodes it for the registrar functions only, not for GetClientsDetails;
+// an order may name another contact of the client as the registrant, as RegisterDomain and TransferDomain get it
+$domainOnly = ['domainid' => 7, 'sld' => 'example', 'tld' => 'sk'];
+$encoded = ['firstname' => 'Pat', 'lastname' => 'O&#039;Brien', 'address1' => '1 &quot;A&quot; Street', 'state' => 'California', 'statecode' => 'CA', 'countrycode' => 'US'] + $GLOBALS['localapi']['GetClientsDetails'][5]['client'];
+$individual = [['domainid' => 7, 'name' => 'legalForm', 'value' => 'Individual'], ['domainid' => 7, 'name' => 'birthDate', 'value' => '1975-03-04']];
+$c = $pending();
+$complete($c);
+Capsule::$data['tbldomainsadditionalfields'] = $individual;
+$plain = $GLOBALS['localapi']['GetClientsDetails'][5]['client'];
+$GLOBALS['localapi']['GetClientsDetails'][5]['client'] = $encoded;
+nicsk_TransferSync($domainOnly);
+$new = $c->contacts[$c->domains['example.sk']['registrant']] ?? [];
+$check('T2b HTML-encoded client data -> decoded', ($new['name'] ?? '') === "Pat O'Brien" && $new['streets'] === ['1 "A" Street'] && $new['sp'] === 'CA', json_encode([$new, $GLOBALS['activity']]));
+$GLOBALS['localapi']['GetClientsDetails'][5]['client'] = $plain;
+$c = $pending();
+$complete($c);
+Capsule::$data['tbldomainsadditionalfields'] = $individual;
+Capsule::$data['tbldomains'][0]['orderid'] = 3;
+Capsule::$data['tblorders'] = [['id' => 3, 'contactid' => 11]];
+$GLOBALS['clientsdetails'] = ['5:11' => ['firstname' => 'Zoe', 'lastname' => 'Iná', 'email' => 'zoe@example.com'] + $plain];
+nicsk_TransferSync($domainOnly);
+$new = $c->contacts[$c->domains['example.sk']['registrant']] ?? [];
+$check('T2b the registrant contact of the order is used', ($new['name'] ?? '') === 'Zoe Iná' && $new['email'] === 'zoe@example.com', json_encode([$new, $GLOBALS['activity']]));
+unset(Capsule::$data['tblorders']);
+
 // T3: takeover impossible (no legal form) -> logged, the transfer still completes and gets locked
 $c = $pending();
 $complete($c);
@@ -337,6 +372,12 @@ $other = ['id' => 40, 'domain' => 'example.sk', 'registrar' => 'nicsk', 'status'
 foreach ([
     'answer lost, domain ours since' => [$lost, ['trDate' => $ago(0)] + $ours, null, true],
     'no connection, domain ours for long' => [new RuntimeException('Could not connect'), ['trDate' => $ago(60)] + $ours, null, false],
+    'answer lost, ours since, auth code changed by the transfer' => [$lost, ['trDate' => $ago(0), 'pw' => 'Other1'] + $ours, null, true],
+    'login refused (2502), ours since 3 days' => [new eppException('Session limit exceeded', 2502), ['trDate' => $ago(3)] + $ours, null, false],
+    'answer lost, ours since before the request' => [$lost, ['trDate' => $ago(0.01)] + $ours, null, false],
+    'no connection, ours since 3 days' => [new RuntimeException('Could not connect'), ['trDate' => $ago(3)] + $ours, null, false],
+    'no connection, pendingTransfer, wrong auth code' => [new RuntimeException('Could not connect'), ['status' => ['pendingTransfer'], 'pw' => 'Other1'] + $foreign, null, false],
+    'retry (2300), pendingTransfer, wrong auth code' => [new eppException('Object pending transfer', 2300), ['status' => ['pendingTransfer'], 'pw' => 'Other1'] + $foreign, null, false],
     'answer lost, ours, no transfer date' => [$lost, $ours, null, false],
     'answer lost, pendingTransfer' => [$lost, ['status' => ['pendingTransfer']] + $foreign, null, true],
     'answer lost, still at the other registrar' => [$lost, $foreign, null, false],
@@ -354,8 +395,25 @@ foreach ([
     if ($row) Capsule::$data['tbldomains'][] = $row;
     $r = nicsk_TransferDomain($tr);
     $finished = strpos($c->domains['example.sk']['registrant'], 'NEW-') === 0;
-    $check("T4 $label -> " . ($wantOk ? 'success' : 'error'), ($wantOk ? ($r === ['success' => true]) : $r === ['error' => $error->getMessage()])
+    $check("T4 $label -> " . ($wantOk ? 'success' : 'error'), ($wantOk ? ($r === ['success' => true]) : (Client::isTransportError($error)
+            ? strpos($r['error'] ?? '', 'No answer from SK-NIC to the transfer request') === 0 && !isset($r['success']) : $r === ['error' => $error->getMessage()]))
         && count($only($c->calls, 'dtransfer')) === 1 && $finished === ($wantOk && $state['clID'] === FakeClient::CLID), json_encode([$r, $c->calls]));
+}
+
+$c = $fresh();
+$c->transferError = $lost;
+$c->domains['example.sk'] = ['status' => ['pendingTransfer']] + $foreign;
+// SK-NIC completes it, and changes the code, before the domain:info with the code
+$c->onInfo = function ($authInfo) use ($c, $ours, $ago) { if ($authInfo !== null) $c->domains['example.sk'] = ['trDate' => $ago(0), 'pw' => 'Changed'] + $ours; };
+$r = nicsk_TransferDomain($tr);
+$check('T4 answer lost, completed between the two domain:info -> success, finished', $r === ['success' => true] && strpos($c->domains['example.sk']['registrant'], 'NEW-') === 0, json_encode([$r, $c->calls]));
+
+// T4b: WHMCS cancels the domain and tells the client when TransferSync answers failed: not for a domain that has just moved
+foreach (['transferred, but not to our Registrar ID' => [$ago(0), 'error'], 'not transferred' => [$ago(60), 'failed'], 'never transferred' => [null, 'failed']] as $label => [$trDate, $want]) {
+    $c = $fresh();
+    $c->domains['example.sk'] = array_filter(['trDate' => $trDate]) + $foreign;
+    $r = nicsk_TransferSync($tr);
+    $check("T4b $label -> $want", isset($r[$want]) && !isset($r[$want === 'error' ? 'failed' : 'error']), json_encode($r));
 }
 
 // T5: TransferSync never takes over a domain that another live row or client holds
@@ -367,7 +425,9 @@ $check('T5 another client holds the domain -> error, nothing changed', isset($r[
 Capsule::$data['tbldomains'][1]['status'] = 'Cancelled';
 $check('T5 the other row is not live -> completed', nicsk_TransferSync($tr)['completed'] ?? false);
 
-// U: renewal, with the WHMCS expiry date as the reference
+// U: renewal, with the WHMCS expiry date as the reference. The dates are in the future whenever this runs.
+$y = (int) gmdate('Y') + 1;
+$next = ($y + 1) . '-01-10';
 $renew = function (string $registry, string $stored, array $domain = []) use ($fresh) {
     $c = $fresh();
     $c->domains['example.sk'] = $domain + ['registrant' => 'WH-X', 'contacts' => [], 'clID' => FakeClient::CLID, 'exDate' => $registry];
@@ -375,41 +435,68 @@ $renew = function (string $registry, string $stored, array $domain = []) use ($f
     return $c;
 };
 $lost = new eppException('Empty XML document when receiving data!');
-$c = $renew('2027-01-10', '2027-01-08');
+$c = $renew("$y-01-10", "$y-01-08");
 $c->loseRenewAnswer = true;
 $r = nicsk_RenewDomain($base);
-$check('U answer lost, the expiry date has moved -> success, sent once', ($r['success'] ?? false) && !isset($r['error']) && $c->calls === ['info example.sk', 'drenew example.sk 2027-01-10 1', 'info example.sk'], json_encode([$r, $c->calls]));
-$c = $renew('2027-01-10', '2027-01-10');
+$check('U answer lost, the expiry date has moved -> success, sent once', ($r['success'] ?? false) && !isset($r['error']) && $c->calls === ['info example.sk', "drenew example.sk $y-01-10 1", 'info example.sk'], json_encode([$r, $c->calls]));
+$c = $renew("$y-01-10", "$y-01-10");
 $c->renewError = $lost;
 $r = nicsk_RenewDomain($base);
-$check('U no answer, the expiry date has not moved -> error with a warning, not repeated', strpos($r['error'] ?? '', $lost->getMessage()) === 0 && strpos($r['error'], 'before retrying') !== false && !isset($r['success']) && count($only($c->calls, 'drenew')) === 1, json_encode([$r, $c->calls]));
+$check('U no answer, the expiry date has not moved -> error with a warning, not repeated', strpos($r['error'] ?? '', 'No answer from SK-NIC') === 0 && strpos($r['error'], 'before retrying') !== false && !isset($r['success']) && count($only($c->calls, 'drenew')) === 1, json_encode([$r, $c->calls]));
 $c->renewError = null;
 $check('U ... and the retry renews', (nicsk_RenewDomain($base)['success'] ?? false) && count($only($c->calls, 'drenew')) === 2, json_encode($c->calls));
-$c = $renew('2027-01-10', '2027-01-10');
+$c = $renew("$y-01-10", "$y-01-10");
 $c->renewError = new eppException('Object status prohibits operation', 2304);
 $r = nicsk_RenewDomain($base);
-$check('U EPP error -> the error, no second domain:info', isset($r['error']) && !isset($r['success']) && $c->calls === ['info example.sk', 'drenew example.sk 2027-01-10 1'], json_encode([$r, $c->calls]));
-$c = $renew('2027-01-10', '2027-01-08');
+$check('U EPP error -> the error, no second domain:info', isset($r['error']) && !isset($r['success']) && $c->calls === ['info example.sk', "drenew example.sk $y-01-10 1"], json_encode([$r, $c->calls]));
+$c = $renew("$y-01-10", "$y-01-08");
 $c->loseRenewAnswer = true;
 $c->infoErrorAfterRenew = $lost;
 $r1 = nicsk_RenewDomain($base);
 $c->loseRenewAnswer = false;
 $c->infoErrorAfterRenew = null;
 $r2 = nicsk_RenewDomain($base);
-$check('U answer lost and SK-NIC cannot be asked -> error says so; retry not renewed again, message asks for a sync', isset($r2['error']) && strpos($r1['error'] ?? '', 'unknown whether') !== false && $only($c->calls, 'drenew') === ['drenew example.sk 2027-01-10 1'] && strpos($r2['error'], 'Synchronise') !== false, json_encode([$r1, $r2, $c->calls]));
-Capsule::$data['tbldomains'][0]['expirydate'] = '2028-01-10';
+$check('U answer lost and SK-NIC cannot be asked -> error says so; retry not renewed again, message says what to do', isset($r2['error']) && strpos($r1['error'] ?? '', 'unknown whether') !== false && $only($c->calls, 'drenew') === ["drenew example.sk $y-01-10 1"] && strpos($r2['error'], 'Correct the expiry date in WHMCS') !== false, json_encode([$r1, $r2, $c->calls]));
+Capsule::$data['tbldomains'][0]['expirydate'] = $next;
 $r = nicsk_RenewDomain($base);
-$check('U after the sync the next renewal is sent', ($r['success'] ?? false) && array_slice($only($c->calls, 'drenew'), -1) === ['drenew example.sk 2028-01-10 1'], json_encode([$r, $c->calls]));
-$c = $renew('2027-01-10', '0000-00-00');
+// The domain sync has moved the WHMCS date, and WHMCS keeps the failed renewal in its module queue with a retry button.
+$check('U retry after the sync -> still not renewed again', strpos($r['error'] ?? '', 'No renewal was sent') === 0 && count($only($c->calls, 'drenew')) === 1, json_encode([$r, $c->calls]));
+$r = nicsk_RenewDomain($base);
+$check('U ... told once, a renewal after that is sent', ($r['success'] ?? false) && array_slice($only($c->calls, 'drenew'), -1) === ["drenew example.sk $next 1"], json_encode([$r, $c->calls]));
+$check('U ... and nothing is left behind', !array_filter(Capsule::$data['tbldomains_extra'] ?? []), json_encode(Capsule::$data));
+$c = $renew("$y-01-10", "$y-01-10");
+$c->renewError = $lost;
+nicsk_RenewDomain($base);
+$extra = Capsule::$data['tbldomains_extra'] ?? [];
+$check('U lost renewal remembered with the date before it', count($extra) === 1 && strpos(reset($extra)['value'], "$y-01-10") !== false, json_encode($extra));
+$c->domains['example.sk']['exDate'] = Capsule::$data['tbldomains'][0]['expirydate'] = $next;
+foreach ($extra as $i => $row) Capsule::$data['tbldomains_extra'][$i]['value'] = json_encode(['time' => time() - 31 * 86400] + json_decode($row['value'], true));
+$c->renewError = null;
+$check('U a lost renewal of more than 30 days ago does not stop the next one', (nicsk_RenewDomain($base)['success'] ?? false), json_encode($c->calls));
+// Not done, renewed by the retry, and paid for once more within the 30 days.
+$c = $renew("$y-01-10", "$y-01-10");
+$c->renewError = $lost;
+nicsk_RenewDomain($base);
+$c->renewError = null;
+nicsk_RenewDomain($base);
+Capsule::$data['tbldomains'][0]['expirydate'] = $next;
+$r = nicsk_RenewDomain($base);
+$check('U lost renewal made up for by the retry -> a further one is not stopped', ($r['success'] ?? false) && count($only($c->calls, 'drenew')) === 3, json_encode([$r, $c->calls]));
+$c = $renew("$y-01-10", '0000-00-00');
 $check('U no WHMCS date -> renewed as before', (nicsk_RenewDomain($base)['success'] ?? false) && count($only($c->calls, 'drenew')) === 1);
-$c = $renew('2027-01-10', '2027-01-10', ['redemption' => true]);
+$c = $renew("$y-01-10", "$y-01-10", ['redemption' => true]);
 $c->loseRenewAnswer = true;
 nicsk_RenewDomain($base);
 $c->loseRenewAnswer = false;
 $r = nicsk_RenewDomain($base);
-$check('U redemption: restored, renewed once, retry refused', isset($r['error']) && $only($c->calls, 'drestore') === ['drestore example.sk'] && $only($c->calls, 'drenew') === ['drenew example.sk 2027-01-10 1'], json_encode([$r, $c->calls]));
-$c = $renew('2027-01-10', '2027-01-10');
+$check('U redemption: restored, renewed once, retry refused', isset($r['error']) && $only($c->calls, 'drestore') === ['drestore example.sk'] && $only($c->calls, 'drenew') === ["drenew example.sk $y-01-10 1"], json_encode([$r, $c->calls]));
+$c = $renew("$y-01-10", "$y-01-10");
 $check('U restored earlier, renewal not sent then -> renewed now', (nicsk_RenewDomain($base)['success'] ?? false) && !$only($c->calls, 'drestore') && count($only($c->calls, 'drenew')) === 1);
+// An expiry date that has passed is not that of a lost renewal, however old the WHMCS date is.
+$expired = gmdate('Y-m-d', time() - 10 * 86400);
+$c = $renew($expired, gmdate('Y-m-d', strtotime("$expired -1 year")), ['redemption' => true]);
+$r = nicsk_RenewDomain($base);
+$check('U expired and a year behind in WHMCS -> restored and renewed', ($r['success'] ?? false) && $only($c->calls, 'drestore') && $only($c->calls, 'drenew') === ["drenew example.sk $expired 1"], json_encode([$r, $c->calls]));
 
 // I: Sync
 $c = $fresh();
@@ -495,6 +582,24 @@ $entry = $GLOBALS['modulelog'][0] ?? [];
 $check('N auth codes redacted, password passed for masking', isset($entry[2]) && strpos($entry[2] . $entry[3], 'Ab1#cd') === false && strpos($entry[2] . $entry[3], 'Q&amp;w9') === false && in_array('S3cret!', (array) $entry[5], true), json_encode($entry));
 
 // Scenarios with other settings / the CLIENTAREA constant, each in its own process.
+// K: an answer that is not XML is an eppException, whatever other code does with libxml, and leaves no error handler behind
+foreach ([true, false] as $internal) {
+    foreach (['command', 'login'] as $command) {
+        $c = $fresh();
+        $c->nextConnection = new UnreadableConnection($command);
+        $before = libxml_use_internal_errors($internal);
+        $handler = set_error_handler(null);
+        restore_error_handler();
+        try { $c->hostInfo('ns1.example.net'); $e = null; } catch (\Throwable $e) {}
+        $after = set_error_handler(null);
+        restore_error_handler();
+        while ($after !== $handler) { restore_error_handler(); $after = set_error_handler(null); restore_error_handler(); $left = true; }
+        libxml_use_internal_errors($before);
+        $check('K unreadable ' . $command . ' answer' . ($internal ? ', libxml errors internal' : ''), $e instanceof eppException && empty($left) && Client::isTransportError($e), $e ? get_class($e) . ' ' . $e->getMessage() . (empty($left) ? '' : ', error handler left') : 'no exception');
+        unset($left);
+    }
+}
+
 foreach (['--tech', '--clientarea'] as $sub) {
     passthru(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg(__FILE__) . ' ' . $sub, $subExit);
     if ($subExit !== 0) {

@@ -113,13 +113,22 @@ function nicsk_rawLogFile(string $path): ?string
 }
 
 /**
- * The error result of a registrar function. In the client area only registry answers (EPP errors)
- * and input validation messages are shown; anything else (connection, configuration, file paths)
+ * A message written for whoever reads the result, without technical details: nicsk_error() passes it on in
+ * the client area too. A renewal paid there must not fail with "Please try again later" when a second
+ * attempt could be charged again.
+ */
+class NicSkNotice extends RuntimeException
+{
+}
+
+/**
+ * The error result of a registrar function. In the client area only registry answers (EPP errors),
+ * input validation messages and notices are shown; anything else (connection, configuration, file paths)
  * goes to the activity log and the client sees a generic message.
  */
 function nicsk_error(\Throwable $e, string $context = ''): array
 {
-    if (defined('CLIENTAREA') && !$e instanceof eppException && !$e instanceof InvalidArgumentException) {
+    if (defined('CLIENTAREA') && !$e instanceof eppException && !$e instanceof InvalidArgumentException && !$e instanceof NicSkNotice) {
         logActivity('nicsk' . ($context !== '' ? ' ' . $context : '') . ': ' . $e->getMessage());
         return ['error' => nicsk_lang('nicsk_error_generic', 'The domain registry could not be reached. Please try again later.')];
     }
@@ -273,10 +282,10 @@ function nicsk_alreadyRenewed(string $registryExpiry, string $storedExpiry, int 
  * error result means that it was not executed.
  *
  * @param string $expiry the registry expiry date before the renewal, YYYY-MM-DD
- * @throws RuntimeException when there was no answer and the renewal is not visible (it may still be
+ * @throws NicSkNotice when there was no answer and the renewal is not visible (it may still be
  *                          executed) or SK-NIC cannot be asked, so that nobody retries blindly
  */
-function nicsk_renewedAnyway(Client $client, string $domain, string $expiry, int $years, \Throwable $error): bool
+function nicsk_renewedAnyway(Client $client, int $domainId, string $domain, string $expiry, int $years, \Throwable $error): bool
 {
     if (!Client::isTransportError($error)) {
         return false;
@@ -290,8 +299,52 @@ function nicsk_renewedAnyway(Client $client, string $domain, string $expiry, int
     } catch (\Exception $e) {
         $state = 'It is unknown whether SK-NIC renewed ' . $domain . ' (it expired on ' . $expiry . ' before)';
     }
-    throw new RuntimeException($error->getMessage() . ' ' . $state
+    logActivity('nicsk RenewDomain ' . $domain . ': ' . $error->getMessage());
+    nicsk_setLostRenewal($domainId, ['expiry' => $expiry, 'years' => $years, 'time' => time()]);
+    throw new NicSkNotice('No answer from SK-NIC to the renewal. ' . $state
         . ': check its expiry date at SK-NIC before retrying, a second renewal is charged again.', 0, $error);
+}
+
+/**
+ * tbldomains_extra name of a renewal that got no answer (JSON: expiry = the registry expiry date before it,
+ * years, time), and how many days it is kept in mind.
+ */
+const NICSK_LOST_RENEWAL = 'nicskLostRenewal';
+const NICSK_LOST_RENEWAL_DAYS = 30;
+
+/**
+ * Remembers a renewal that got no answer, or forgets it (null). The domain sync moves the WHMCS expiry date,
+ * so nicsk_alreadyRenewed() cannot tell afterwards that it was done, while WHMCS keeps the failed renewal
+ * in its module queue, to be retried with one click. A failure is only logged.
+ */
+function nicsk_setLostRenewal(int $domainId, ?array $renewal): void
+{
+    try {
+        Capsule::table('tbldomains_extra')->where('domain_id', $domainId)->where('name', NICSK_LOST_RENEWAL)->delete();
+        if ($renewal !== null) {
+            $now = date('Y-m-d H:i:s');
+            Capsule::table('tbldomains_extra')->insert(['domain_id' => $domainId, 'name' => NICSK_LOST_RENEWAL,
+                'value' => json_encode($renewal), 'created_at' => $now, 'updated_at' => $now]);
+        }
+    } catch (\Exception $e) {
+        logActivity('nicsk RenewDomain: the renewal without an answer of domain #' . $domainId . ' could not be recorded: ' . $e->getMessage());
+    }
+}
+
+/**
+ * Whether an earlier renewal of the domain that got no answer was done all the same: the registry expiry
+ * date has moved by its years since.
+ */
+function nicsk_lostRenewalDone(int $domainId, string $registryExpiry): bool
+{
+    try {
+        $renewal = json_decode((string) Capsule::table('tbldomains_extra')->where('domain_id', $domainId)
+            ->where('name', NICSK_LOST_RENEWAL)->value('value'), true);
+    } catch (\Exception $e) {
+        return false;
+    }
+    return is_array($renewal) && time() - (int) ($renewal['time'] ?? 0) <= NICSK_LOST_RENEWAL_DAYS * 86400
+        && nicsk_alreadyRenewed($registryExpiry, (string) ($renewal['expiry'] ?? ''), (int) ($renewal['years'] ?? 1));
 }
 
 /**
@@ -300,39 +353,64 @@ function nicsk_renewedAnyway(Client $client, string $domain, string $expiry, int
 const NICSK_TRANSFER_RETRY_DAYS = 7;
 
 /**
+ * Answers to a transfer request that are given for a request with the right auth code only: not eligible,
+ * pending already, already ours. Any other error, such as a refused login, says nothing about the code.
+ */
+const NICSK_TRANSFER_CODE_ACCEPTED = [2106, 2300, 2304];
+
+/**
  * After a failed transfer request: the domain:info if the transfer has gone through or is pending
  * after all (a lost answer, or a retry of such a request), else null.
  *
  * Never for a refused auth code, nor for a domain that another WHMCS row or client holds. A domain
  * that is ours must also have been transferred recently: otherwise ordering the transfer of any domain
- * already with us would hand it to the orderer, whatever the auth code. That goes for a transport error
- * too: the connection may have failed before the request was sent.
+ * already with us would hand it to the orderer. After a transport error or a refused
+ * login nobody has checked the auth code: a domain that is ours must have been transferred since the request (SK-NIC
+ * changes the code when the transfer completes, so it proves nothing then). For a pending one the code is
+ * checked.
+ *
+ * @param int $requestedAt time() just before the transfer request
  */
-function nicsk_transferDoneAnyway(Client $client, string $domain, array $params, \Throwable $error): ?InfoDomainResponse
+function nicsk_transferDoneAnyway(Client $client, string $domain, string $authInfo, array $params, \Throwable $error, int $requestedAt): ?InfoDomainResponse
 {
-    if (nicsk_isEppError($error, Client::AUTHORIZATION_ERROR) || nicsk_isEppError($error, Client::INVALID_AUTH_CODE)) {
-        return null;
-    }
-    try {
-        $info = $client->domainInfo($domain);
-    } catch (\Exception $e) {
-        return null;
-    }
-    $ours = $client->isOurs($info->getDomainClientId());
-    if (!$ours && !$info->hasStatus('pendingTransfer')) {
-        return null;
-    }
     // Pending rows count too: the transfer may be another client's order whose answer was lost.
-    if (nicsk_domainHeldElsewhere($domain, (int) ($params['domainid'] ?? 0), nicsk_domainUserId($params), true)) {
+    if (nicsk_isEppError($error, Client::AUTHORIZATION_ERROR) || nicsk_isEppError($error, Client::INVALID_AUTH_CODE)
+        || nicsk_domainHeldElsewhere($domain, (int) ($params['domainid'] ?? 0), nicsk_domainUserId($params), true)) {
         return null;
     }
-    if ($ours) {
-        $transferred = strtotime((string) $info->getDomainTransferDate());
-        if ($transferred === false || time() - $transferred > NICSK_TRANSFER_RETRY_DAYS * 86400) {
+    $codeUnchecked = !$error instanceof eppException || !in_array((int) $error->getCode(), NICSK_TRANSFER_CODE_ACCEPTED, true);
+    // 5 minutes for a difference of the clocks
+    $since = $codeUnchecked ? $requestedAt - 300 : time() - NICSK_TRANSFER_RETRY_DAYS * 86400;
+    // Twice, because the transfer may complete, and the code change, between the two domain:info.
+    for ($attempt = 0; $attempt < 2; $attempt++) {
+        try {
+            $info = $client->domainInfo($domain);
+        } catch (\Exception $e) {
             return null;
         }
+        if ($client->isOurs($info->getDomainClientId())) {
+            return nicsk_transferredSince($info, $since) ? $info : null;
+        }
+        if (!$info->hasStatus('pendingTransfer')) {
+            return null;
+        }
+        try {
+            $client->domainInfo($domain, $authInfo);
+            return $info;
+        } catch (\Exception $e) {
+            // A wrong code, or one that the completed transfer has just changed.
+        }
     }
-    return $info;
+    return null;
+}
+
+/**
+ * Whether the last transfer of the domain was completed at $since (a Unix time) or later.
+ */
+function nicsk_transferredSince(InfoDomainResponse $info, int $since): bool
+{
+    $transferred = strtotime((string) $info->getDomainTransferDate());
+    return $transferred !== false && $transferred >= $since;
 }
 
 /**
@@ -987,7 +1065,7 @@ function nicsk_registrantParams(array $params): array
     }
 
     $domainId = (int) ($params['domainid'] ?? 0);
-    $row = Capsule::table('tbldomains')->where('id', $domainId)->first(['id', 'userid']);
+    $row = Capsule::table('tbldomains')->where('id', $domainId)->first(['id', 'userid', 'orderid']);
     if (!$row || (int) $row->userid <= 0) {
         throw new RuntimeException('The WHMCS domain #' . $domainId . ' or its client was not found.');
     }
@@ -997,6 +1075,19 @@ function nicsk_registrantParams(array $params): array
         throw new RuntimeException('GetClientsDetails failed: ' . ($result['message'] ?? 'no answer'));
     }
     $details = isset($result['client']) && is_array($result['client']) ? $result['client'] + $result : $result;
+    // The order may name another contact of the client as the registrant; RegisterDomain and TransferDomain get
+    // that one. GetClientsDetails has no parameter for it, but loads the WHMCS function that has.
+    $contactId = (int) Capsule::table('tblorders')->where('id', (int) ($row->orderid ?? 0))->value('contactid');
+    if ($contactId > 0) {
+        if (!function_exists('getClientsDetails')) {
+            throw new RuntimeException('The registrant contact #' . $contactId . ' of the order cannot be read.');
+        }
+        $details = getClientsDetails((int) $row->userid, $contactId);
+    }
+    // Stored HTML-encoded; WHMCS decodes only what it passes to the registrar functions itself.
+    $get = function (string $key) use ($details): string {
+        return html_entity_decode((string) ($details[$key] ?? ''), ENT_QUOTES, 'UTF-8');
+    };
 
     $fields = [];
     foreach (Capsule::table('tbldomainsadditionalfields')->where('domainid', $domainId)->get(['name', 'value']) as $field) {
@@ -1005,8 +1096,10 @@ function nicsk_registrantParams(array $params): array
 
     $contact = ['userid' => (int) $row->userid, 'additionalfields' => $fields];
     foreach (['firstname', 'lastname', 'companyname', 'email', 'address1', 'address2', 'city', 'state', 'postcode'] as $key) {
-        $contact[$key] = (string) ($details[$key] ?? '');
+        $contact[$key] = $get($key);
     }
+    // As WHMCS passes it to RegisterDomain and TransferDomain: the code, not the name.
+    $contact['state'] = $get('statecode') ?: $contact['state'];
     $contact['countrycode'] = (string) ($details['countrycode'] ?? $details['country'] ?? '');
     $contact['fullphonenumber'] = (string) ($details['phonenumberformatted'] ?? $details['phonenumber'] ?? '');
     // GetClientsDetails returns the data as stored (UTF-8): no 'original' copy needed.
