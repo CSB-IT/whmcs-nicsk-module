@@ -52,7 +52,12 @@ certs/                          TLS client certificates of a development copy (c
 `NICSK_PROD_HOST`, `NICSK_PROD_PORT` override the hosts (e.g. for a tunnel).
 
 `Client` connects and logs in on the first command, keeps the session for the rest of the request or
-cron run, sends `<hello>` after 240 s idle and logs out in its destructor. Every command is written to
+cron run, sends `<hello>` after 240 s idle and logs out in its destructor. Each answer is awaited once,
+for 30 s without data (the library's 5 further reads are switched off). After a transport failure (a
+timeout, a closed connection, a failed `<hello>`) or a 25xx answer the connection is closed without a
+logout and the next command opens a new one, so it cannot read the late answer of the failed command.
+A failed command is never repeated by the client: the registry may have executed it. Every command is
+written to
 the WHMCS module log (`logModuleCall`) with the password, the authInfo codes (`domain:pw`,
 `contact:pw`) and birth dates (`persIdent`) masked (`Client::redact()`). *Raw EPP log file*
 additionally writes the library's raw traffic log (it masks passwords and authInfo, not birth dates);
@@ -66,9 +71,12 @@ The TLS connection always verifies the SK-NIC server certificate (chain and name
 Ownership checks (`Client::isOurs()`) compare an object's clID with the *Registrar ID* setting, or
 with the EPP username when that is empty. The two differ when the login is a separate EPP user.
 
-EPP errors are thrown as `eppException` with the EPP result code; connection problems as
-`RuntimeException`. The WHMCS functions turn both into `['error' => ...]` (`nicsk_error()`; in the
-client area only EPP and validation errors are shown as they are).
+EPP errors are thrown as `eppException` with the EPP result code; connection problems as an
+`eppException` with a code below 2000 or a `RuntimeException` (`Client::isTransportError()`). The
+WHMCS functions turn both into `['error' => ...]` (`nicsk_error()`; in the client area only EPP and validation errors are shown as they are).
+
+Domain and nameserver names are sent as lower-case ASCII, an IDN as its A-label
+(`nicsk_asciiDomain()`); searches in `tbldomains` accept both forms (`nicsk_domainForms()`).
 
 ## Registrant identity
 
@@ -98,14 +106,38 @@ valid address, and the postcode is limited to letters, digits, space and `-` (th
 not escape those two elements).
 
 `userid` is `0` for a contact found on domains of more clients (by `bin/sync-contacts.php`, also when
-the table already records it for another client), `NULL` when unknown (rows from before the column:
-on upgrade it is filled from the contact's domain where possible). Save Contact Details updates a
-contact in place only when it is recorded for this client (`nicsk_contactOwnedBy()`); a registrant
-of another client, shared or of unknown owner is replaced with a contact of the client (like a
-foreign one), and such an admin or tech contact is not edited either: its role gets a contact of
-this client with the same legal identity (one `domain:update`).
+the table already records it for another client, and by Sync, see below), `NULL` when unknown (rows
+from before the column: on upgrade it is filled from the contact's domain where possible).
 
 Admin contact = registrant. Tech contact = the *Tech contact ID* setting if given, else the registrant.
+
+## Saving contact details (`nicsk_planContactChanges`)
+
+A contact is usually on more domains of its client, so a change in place reaches all of them. What is
+sent is therefore decided per role, and checked completely before the first change:
+
+| Change in the role | What happens |
+|---|---|
+| nothing | nothing is sent |
+| address, phone or email | `contact:update` in place, if the contact is this client's alone; the name and organisation are sent as the registry has them |
+| name, organisation, legal form or identifier | another contact (reused or created as above) for that role, on this domain only; the old contact is not touched |
+| changed to data different from an earlier role that keeps the same contact | another contact for that role |
+| nothing, while an earlier role with the same contact got another address, phone or email | the role keeps the contact, so it follows the change |
+
+- **Identity of the registrant**: the legal form and identifier come from the domain's additional
+  fields. For another person or company, change those fields first. When they are missing or invalid, an
+  address change still works, a name change is refused.
+- **Identity of admin and tech**: a contact with the registrant's new name gets the registrant's
+  identity; one renamed to somebody else gets no identifier, because the module does not know it (OT&E
+  accepts this for these roles, production is not checked).
+- **"This client's alone"** (`nicsk_contactEditableBy()`): recorded for exactly this client, and the
+  domain it was created for does not belong to another client now. A registrant contact that fails this,
+  or that is foreign or of unknown owner, is replaced together with the admin and tech contacts
+  (`nicsk_takeOverContacts()`); such an admin or tech contact is replaced in its role.
+- **Domains moved between WHMCS clients**: EPP cannot tell which domains use a contact. Sync compares the
+  contacts of every domain with their recorded client and marks those of another client as shared (`0`),
+  which ends changes in place. Until the first Sync after the move only the contact's own first domain
+  is recognised; run `bin/sync-contacts.php --domain=NAME` after a move to close that gap at once.
 
 ## Security measures
 
@@ -116,15 +148,23 @@ Admin contact = registrant. Tech contact = the *Tech contact ID* setting if give
 - **Contacts**: per WHMCS client, see above.
 - **Client area**: state-changing functions (nameservers, child nameservers, lock, contacts, EPP
   code, DNSSEC) first check that the WHMCS row is this module's, Active, and the newest live row of
-  its name (`nicsk_assertClientMayManage()`); child nameservers must be under the domain
-  (`nicsk_childNameserver()`). Clients see registry answers and validation messages, but connection
+  its name (`nicsk_assertClientMayManage()`). Only the admin area (`ADMINAREA`) and the command line are
+  exempt; an environment that is not recognised (e.g. the WHMCS API) is checked like the client
+  area. Child nameservers must be under the domain (`nicsk_childNameserver()`). Clients see registry answers and validation messages, but connection
   or configuration errors only as a generic message (details in the activity log, `nicsk_error()`).
 - **DNSSEC page**: POST + `check_token()` for every change, strict DS validation, records removed
   by value, every template variable escaped, the confirmation text JSON-encoded.
 - **Registration**: an "object exists" answer counts as success only for a domain of ours with this
   order's registrant, created in the last 30 minutes, that no other WHMCS row or client holds.
+- **Transfer**: a failed request counts as success only if the domain is pending or ours afterwards, no
+  other live WHMCS row or client holds it, and the auth code was not refused; a
+  domain of ours must also have a transfer date in the last 7 days, whatever the error was, so a domain
+  already with us cannot be ordered away. TransferSync does not take over a
+  domain that another live row or client holds.
 - **Sync**: only a `domain:info` naming another registrar marks a domain as transferred away; a 2201
-  refusal is reported as an error.
+  refusal is reported as an error, and so is another registrar's ID while the registrant is still our
+  contact (a wrong *Registrar ID* setting would otherwise mark every domain); the message tells from the
+  contact's registrar whether the setting is wrong or the domain really left, and the status is then set by hand.
 - **Web access**: deny-all `.htaccess` in the module root (only `logo.png` is served) and in each
   subfolder; [nginx.conf](nginx.conf) for nginx. The TLS key belongs outside the web root.
 
@@ -133,17 +173,17 @@ Admin contact = registrant. Tech contact = the *Tech contact ID* setting if give
 | Function | EPP |
 |---|---|
 | RegisterDomain | host check/create for out-of-zone NS, contact reuse/create, `domain:create` (with DS if given). Guards against WHMCS calling it twice in one request; on 2302 it succeeds only if the domain is ours, its registrant is the contact just chosen for this client, it was created in the last 30 minutes, and no other WHMCS domain row or client holds it – else "already registered". Then `domain:update` adds `clientTransferProhibited` (failure only logged) |
-| TransferDomain | `domain:transfer op=request` with the EPP code and a period (required, 1 year by default); the registrant's legal form is checked first. SK-NIC answers 1001 (server-approved, done within a minute), so TransferSync usually finishes it; on a 1000 answer it is finished at once (see TransferSync) |
-| RenewDomain | `domain:info` for the expiry date; `rgp:restore` first if in redemption; `domain:renew` |
+| TransferDomain | `domain:transfer op=request` with the EPP code and a period (required, 1 year by default); the registrant's legal form is checked first. SK-NIC answers 1001 (server-approved, done within a minute), so TransferSync usually finishes it; on a 1000 answer it is finished at once (see TransferSync). After an error one `domain:info`: ours or `pendingTransfer` → success, see *Security measures* |
+| RenewDomain | `domain:info` for the expiry date; `rgp:restore` first if in redemption; `domain:renew`, unless the registry expiry date (after a restore) is already the requested years later than `tbldomains.expirydate` (14 days tolerance): then an earlier renewal was executed and its answer lost, and the error asks for a Sync instead of charging again. If `domain:renew` itself gets no answer, one `domain:info` follows at once: a moved expiry date is a success, anything else an error that asks to check the date before retrying |
 | Get/SaveNameservers | `domain:info`, then add/remove the difference; missing hosts created |
 | Register/Modify/DeleteNameserver | `host:create` / `host:update` / `host:delete`, only for hosts under the domain |
 | Get/SaveRegistrarLock | `clientTransferProhibited` |
 | GetContactDetails | registrant `contact:info` |
-| SaveContactDetails | `contact:update` of this client's contacts only; a foreign, shared or unknown registrant is replaced (new contact + registrant change), such an admin/tech role gets a contact of this client |
+| SaveContactDetails | address, phone, email: `contact:update` of this client's contacts only; another name, organisation or identifier, or a contact that is not this client's alone: another contact and `domain:update`, see *Saving contact details* |
 | GetEPPCode | sets a new random authInfo with `domain:update` and returns it |
 | RequestDelete | `domain:delete` |
-| Sync | `domain:info`: another registrar's clID → transferred away (a 2201 refusal is an error, not a transfer); `pendingDelete`/redemption → expired; else active + expiry date |
-| TransferSync | `domain:info`: ours → completed; first `clientTransferProhibited` added if missing and registrant/admin/tech replaced with a contact of the domain's client unless the registrant already is one (failures only logged). The registrant data come from the params, or from WHMCS (`GetClientsDetails`, `tbldomainsadditionalfields`) when the params have only the domain fields; `pendingTransfer` → no change; else failed |
+| Sync | `domain:info`: another registrar's clID → transferred away (an error instead if the registrant is still our contact, or on a 2201 refusal); contacts recorded for another client are marked shared; `pendingDelete`/redemption → expired; else active + expiry date |
+| TransferSync | `domain:info`: ours → completed (an error if another live WHMCS row or client holds the domain); first `clientTransferProhibited` added if missing and registrant/admin/tech replaced with a contact of the domain's client unless the registrant already is one (failures only logged). The registrant data come from the params, or from WHMCS (`GetClientsDetails`, `tbldomainsadditionalfields`) when the params have only the domain fields; `pendingTransfer` → no change; else failed |
 | GetDomainInformation | nameservers, expiry, lock, restorable flag |
 | CheckAvailability | `domain:check` for `.sk` and `.org.sk`; `Blocked` → reserved |
 | dnssec (client area) | `domain:info` DS list; secDNS add/remove (a record is removed by its values) |
@@ -159,6 +199,7 @@ Admin contact = registrant. Tech contact = the *Tech contact ID* setting if give
 | `AuxContactCreateDomainRequest::addAuxContact()` adds the extension element twice | auxcontact not created yet |
 | contact:update writes `chg` before `add`/`rem` (wrong order if both are present) | the module only sends `chg` |
 | contact:update sends one postalInfo form; SK-NIC keeps the other one unchanged | `UpdateContactRequest` sends the same data as `int` and `loc`; `InfoContactResponse` reads `loc` first |
+| `writeandread()` reads 5 more times after a timeout (6 × 30 s), and a late answer stays on the connection for the next command | `setRetry(0)`, connection closed without logout after a transport failure (`Client::drop()`) |
 | random authInfo helpers often lack symbols; SK-NIC requires one | `Client::randomPassword()` always includes one of `#%+-=@_.:` |
 | `contact:pc` and `contact:email` are not escaped (a `&` creates an entity reference) | postcode limited to letters, digits, space, `-`; email validated |
 | `connect()` sets `verify_peer` to false whenever a client certificate is set (`isset(false)` is true), so the server certificate is never verified | `Connection::connect()` creates the TLS context itself: `verify_peer`, `verify_peer_name`, TLS 1.2+ |

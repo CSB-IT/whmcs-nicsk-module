@@ -37,7 +37,9 @@ use RuntimeException;
  *
  * One session per instance: the first command logs in, and the destructor (Metaregistrar's)
  * logs out. SK-NIC drops a session after 300 seconds without a command, so a session idle for
- * longer than KEEPALIVE_SECONDS gets a <hello> first, and is reopened if that fails.
+ * longer than KEEPALIVE_SECONDS gets a <hello> first, and is reopened if that fails. After a
+ * transport failure (a timeout, a closed connection) the connection is dropped without a logout, so
+ * the next command starts on a new one and cannot read the late answer of the failed command.
  *
  * Has no WHMCS dependency, so the bin/ scripts can use it outside WHMCS too. Inside WHMCS every
  * command and response goes to the module log through logModuleCall().
@@ -53,6 +55,9 @@ class Client
     const OBJECT_EXISTS = 2302;
     const OBJECT_DOES_NOT_EXIST = 2303;
     const AUTHORIZATION_ERROR = 2201;
+    const INVALID_AUTH_CODE = 2202;
+    /** 2500-2502: the server closes the connection after the answer */
+    const SERVER_CLOSING = 2500;
 
     /** @var array */
     private $settings;
@@ -130,18 +135,26 @@ class Client
 
     public function disconnect(): void
     {
-        if ($this->connection) {
-            try {
-                $this->connection->logout();
-            } catch (\Throwable $e) {
-                // The session may already be gone; nothing to do.
-            }
-            try {
-                $this->connection->disconnect();
-            } catch (\Throwable $e) {
-            }
+        try {
+            $this->connection?->logout();
+        } catch (\Throwable $e) {
+            // The session may already be gone; nothing to do.
+        }
+        $this->drop();
+    }
+
+    /**
+     * Closes the connection without a logout: after a transport failure the logout would wait for an
+     * answer too, or read the late answer of the failed command.
+     */
+    private function drop(): void
+    {
+        try {
+            $this->connection?->disconnect();
+        } catch (\Throwable $e) {
         }
         $this->connection = null;
+        $this->lastActivity = 0;
     }
 
     public function __destruct()
@@ -151,7 +164,9 @@ class Client
 
     /**
      * Sends a command and returns the response. Throws eppException for an EPP error result
-     * (the code is the EPP result code) and RuntimeException when the connection fails.
+     * (the code is the EPP result code), and an eppException with a code below 2000 or a
+     * RuntimeException when the connection fails. The command is not repeated then: the registry may
+     * have executed it.
      */
     public function request(eppRequest $request): eppResponse
     {
@@ -160,9 +175,12 @@ class Client
 
         try {
             $response = $connection->request($request);
-        } catch (eppException $e) {
-            $failed = $e->getResponse();
+        } catch (\Throwable $e) {
+            $failed = $e instanceof eppException ? $e->getResponse() : null;
             $this->log($action, $request->saveXML(), $failed instanceof \DOMDocument ? $failed->saveXML() : $e->getMessage());
+            if (self::isTransportError($e) || (int) $e->getCode() >= self::SERVER_CLOSING) {
+                $this->drop();
+            }
             throw $e;
         }
 
@@ -170,6 +188,7 @@ class Client
         $this->log($action, $request->saveXML(), $response ? $response->saveXML() : '');
 
         if (!$response instanceof eppResponse) {
+            $this->drop();
             throw new RuntimeException('No response from the SK-NIC EPP server for ' . $action . '.');
         }
 
@@ -181,8 +200,32 @@ class Client
      */
     public function hello(): void
     {
-        $this->connection()->request(new eppHelloRequest());
+        $this->connection();
+        $this->sendHello();
+    }
+
+    /**
+     * The <hello> on the open connection, which is dropped if it fails. Must not call connection(),
+     * which calls this for the keepalive.
+     */
+    private function sendHello(): void
+    {
+        try {
+            $this->connection->request(new eppHelloRequest());
+        } catch (\Throwable $e) {
+            $this->drop();
+            throw $e;
+        }
         $this->lastActivity = time();
+    }
+
+    /**
+     * Whether the command got no EPP answer (a timeout, a closed connection, an unreadable answer), so
+     * it is unknown whether the registry executed it. EPP error results have codes from 2000.
+     */
+    public static function isTransportError(\Throwable $e): bool
+    {
+        return !$e instanceof eppException || (int) $e->getCode() < 2000;
     }
 
     // ----------------------------------------------------------------------------------------
@@ -529,18 +572,26 @@ class Client
         return $secdns;
     }
 
+    /**
+     * A connection object that is not connected yet (the offline tests replace it).
+     */
+    protected function newConnection(): Connection
+    {
+        return new Connection(!empty($this->settings['logFile']));
+    }
+
     private function connection(): Connection
     {
         if ($this->connection && $this->lastActivity && time() - $this->lastActivity > self::KEEPALIVE_SECONDS) {
             try {
-                $this->hello();
+                $this->sendHello();
             } catch (\Throwable $e) {
-                $this->disconnect();
+                // The connection is gone: a new one is opened below.
             }
         }
 
         if (!$this->connection) {
-            $connection = new Connection(!empty($this->settings['logFile']));
+            $connection = $this->newConnection();
             if (!empty($this->settings['logFile'])) {
                 $connection->setLogFile($this->settings['logFile']);
             }
@@ -549,6 +600,8 @@ class Client
             $connection->setUsername($this->settings['username']);
             $connection->setPassword($this->settings['password']);
             $connection->setTimeout((int) $this->settings['timeout']);
+            // Upstream reads 5 more times after a timeout (6 x 30 seconds).
+            $connection->setRetry(0);
 
             if (!empty($this->settings['certFile'])) {
                 foreach (array_filter([$this->settings['certFile'], $this->settings['keyFile']]) as $file) {

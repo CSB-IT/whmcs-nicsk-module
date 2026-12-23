@@ -130,6 +130,8 @@ if (!$second) {
     $check('GetEPPCode', $code !== '', $json(array_keys($r)));
 
     $transfer = ['eppcode' => $code, 'userid' => 6, 'email' => 'transfer@example.sk', 'firstname' => 'Eva', 'lastname' => 'Prevodová'] + $params;
+    // WHMCS has the domain for the gaining client from here on (TransferSync refuses it to anyone else).
+    Capsule::$data['tbldomains'][0]['userid'] = 6;
 
     nicsk_epp($second);
     $r = nicsk_TransferDomain($transfer);

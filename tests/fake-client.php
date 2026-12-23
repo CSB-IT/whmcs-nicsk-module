@@ -9,22 +9,46 @@ use NicSk\Epp\ContactIdent;
 use NicSk\Epp\InfoContactResponse;
 use NicSk\Epp\InfoDomainResponse;
 
+/** A Connection without a socket: records what it is asked to do, and fails as told. */
+class FakeConnection extends Connection
+{
+    public $log = []; public $fail = [];
+    public function connect($hostname = null, $port = null) { $this->log[] = 'connect'; $this->connected = true; return true; }
+    public function login($usecdata = false) { $this->log[] = 'login'; $this->loggedin = true; return true; }
+    public function logout() { $this->log[] = 'logout'; $this->loggedin = false; return true; }
+    public function disconnect() { $this->log[] = 'disconnect'; return parent::disconnect(); }
+    public function request($eppRequest) {
+        $name = (new ReflectionClass($eppRequest))->getShortName();
+        $this->log[] = $name;
+        if (isset($this->fail[$name])) throw $this->fail[$name];
+        $r = new \NicSk\Vendor\Metaregistrar\EPP\eppResponse();
+        $r->loadXML('<?xml version="1.0"?><epp xmlns="urn:ietf:params:xml:ns:epp-1.0"><response><result code="1000"><msg>ok</msg></result></response></epp>');
+        return $r;
+    }
+}
+
 class FakeClient extends Client
 {
     const CLID = 'PRU-1';
     public $domains = []; public $contacts = []; public $calls = []; public $seq = 0; public $authErrors = false; public $lockErrors = false; public $transferResult = 1000;
+    public $transferError = null; public $loseRenewAnswer = false; public $renewError = null; public $infoErrorAfterRenew = null; private $infoError = null;
+    /** @var FakeConnection[] connections opened by commands this class does not fake (hostInfo(), hello()) */
+    public $connections = []; public $nextFail = [];
     private $conn;
-    public function __construct() { parent::__construct(['username' => 'epp_user', 'password' => 'x', 'registrarId' => self::CLID]); $this->conn = new Connection(); }
+    public function __construct(?string $registrarId = self::CLID) { parent::__construct(['username' => 'epp_user', 'password' => 'x', 'registrarId' => $registrarId]); $this->conn = new Connection(); }
+    protected function newConnection(): Connection { $c = new FakeConnection(); $c->fail = $this->nextFail; $this->nextFail = []; return $this->connections[] = $c; }
     private function xml($inner, $ext = '') { return '<?xml version="1.0"?><epp xmlns="urn:ietf:params:xml:ns:epp-1.0"><response><result code="1000"><msg>ok</msg></result><resData>' . $inner . '</resData>' . ($ext ? "<extension>$ext</extension>" : '') . '<trID><svTRID>x</svTRID></trID></response></epp>'; }
     private function load($class, $xml) { $r = new $class(); $r->loadXML($xml); $r->setXpath($this->conn->getServices()); $r->setXpath($this->conn->getExtensions()); return $r; }
     public function domainInfo(string $domain, ?string $authInfo = null): InfoDomainResponse {
         $this->calls[] = "info $domain";
+        if ($this->infoError) { $e = $this->infoError; $this->infoError = null; throw $e; }
         if ($this->authErrors) throw new eppException('Authorization error', 2201);
         if (!isset($this->domains[$domain])) throw new eppException('Object does not exist', 2303);
         $d = $this->domains[$domain];
         $c = ''; foreach ($d['contacts'] as $t => $ids) foreach ($ids as $id) $c .= "<domain:contact type=\"$t\">$id</domain:contact>";
         $s = ''; foreach ($d['status'] ?? ['ok'] as $st) $s .= "<domain:status s=\"$st\"/>";
-        return $this->load(InfoDomainResponse::class, $this->xml("<domain:infData xmlns:domain=\"urn:ietf:params:xml:ns:domain-1.0\"><domain:name>$domain</domain:name>$s<domain:registrant>{$d['registrant']}</domain:registrant>$c<domain:clID>{$d['clID']}</domain:clID><domain:crDate>" . ($d['crDate'] ?? '2020-01-01T00:00:00.0Z') . "</domain:crDate><domain:exDate>{$d['exDate']}T23:59:59.0Z</domain:exDate></domain:infData>"));
+        return $this->load(InfoDomainResponse::class, $this->xml("<domain:infData xmlns:domain=\"urn:ietf:params:xml:ns:domain-1.0\"><domain:name>$domain</domain:name>$s<domain:registrant>{$d['registrant']}</domain:registrant>$c<domain:clID>{$d['clID']}</domain:clID><domain:crDate>" . ($d['crDate'] ?? '2020-01-01T00:00:00.0Z') . "</domain:crDate><domain:exDate>{$d['exDate']}T23:59:59.0Z</domain:exDate>" . (isset($d['trDate']) ? "<domain:trDate>{$d['trDate']}</domain:trDate>" : '') . '</domain:infData>',
+            empty($d['redemption']) ? '' : '<rgp:infData xmlns:rgp="urn:ietf:params:xml:ns:rgp-1.0"><rgp:rgpStatus s="redemptionPeriod"/></rgp:infData>'));
     }
     public function contactInfo(string $id): InfoContactResponse {
         $this->calls[] = "cinfo $id";
@@ -71,11 +95,18 @@ class FakeClient extends Client
     public function domainCreate(string $domain, int $years, string $registrant, array $contacts, array $nameservers, string $authInfo, array $dsRecords = []) { if (isset($this->domains[$domain])) throw new eppException('Object exists', 2302); $this->calls[] = "dcreate $domain $years reg=$registrant " . json_encode($contacts); $this->domains[$domain] = ['registrant' => $registrant, 'contacts' => $contacts, 'clID' => self::CLID, 'exDate' => date('Y-m-d', strtotime("+$years years")), 'crDate' => gmdate('Y-m-d\TH:i:s.0\Z')]; }
     public function domainTransfer(string $domain, string $authInfo, int $years = 1) {
         $this->calls[] = "dtransfer $domain $years";
+        if ($this->transferError) throw $this->transferError;
         if ($this->transferResult === 1000) $this->domains[$domain]['clID'] = self::CLID; else $this->domains[$domain]['status'] = ['pendingTransfer'];
         return $this->load(\NicSk\Vendor\Metaregistrar\EPP\eppResponse::class, str_replace('code="1000"', 'code="' . $this->transferResult . '"', $this->xml('')));
     }
-    public function domainRenew(string $domain, string $currentExpiry, int $years) { $this->calls[] = "drenew $domain $currentExpiry $years"; }
-    public function domainRestore(string $domain) { $this->calls[] = "drestore $domain"; }
+    public function domainRenew(string $domain, string $currentExpiry, int $years) {
+        $this->calls[] = "drenew $domain $currentExpiry $years";
+        $this->infoError = $this->infoErrorAfterRenew;
+        if ($this->renewError) throw $this->renewError;
+        $this->domains[$domain]['exDate'] = date('Y-m-d', strtotime("$currentExpiry +$years years"));
+        if ($this->loseRenewAnswer) throw new eppException('Empty XML document when receiving data!');
+    }
+    public function domainRestore(string $domain) { $this->calls[] = "drestore $domain"; unset($this->domains[$domain]['redemption']); }
     public function hostCreate(string $host, array $ipAddresses = []) { $this->calls[] = "hcreate $host"; }
     public function hostUpdate(string $host, array $addIps, array $removeIps, ?string $newName = null) { $this->calls[] = "hupdate $host"; }
     public function hostDelete(string $host) { $this->calls[] = "hdelete $host"; }

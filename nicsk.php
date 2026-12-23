@@ -21,6 +21,7 @@ use NicSk\Epp\ContactIdent;
 use NicSk\Epp\InfoContactResponse;
 use WHMCS\Application\Support\Facades\App;
 use WHMCS\Carbon;
+use WHMCS\Database\Capsule;
 use WHMCS\Domains\DomainLookup\ResultsList;
 use WHMCS\Domains\DomainLookup\SearchResult;
 
@@ -174,15 +175,27 @@ function nicsk_TransferDomain($params)
         nicsk_identFromParams($params);
         $client = nicsk_epp();
 
-        $response = $client->domainTransfer($domain, $authInfo, (int) ($params['regperiod'] ?? 1));
-
         // 1000: executed at once, finished here. 1001 (what SK-NIC answers: server-approved, done
         // within a minute): TransferSync finishes it once the domain is ours.
-        if ((int) $response->getResultCode() === 1000) {
+        $info = null;
+        try {
+            $response = $client->domainTransfer($domain, $authInfo, (int) ($params['regperiod'] ?? 1));
+            $completed = (int) $response->getResultCode() === 1000;
+        } catch (\Exception $e) {
+            // The request may have been executed all the same: its answer, or that of an earlier try, was lost.
+            $info = nicsk_transferDoneAnyway($client, $domain, $params, $e);
+            if (!$info) {
+                throw $e;
+            }
+            $completed = $client->isOurs($info->getDomainClientId());
+            logActivity('nicsk TransferDomain ' . $domain . ': ' . $e->getMessage() . ' The domain is '
+                . ($completed ? 'already ours' : 'in pendingTransfer') . ' at SK-NIC, so the transfer counts as requested.');
+        }
+
+        if ($completed) {
             try {
-                $info = $client->domainInfo($domain);
+                $info = $info ?: $client->domainInfo($domain);
             } catch (\Exception $e) {
-                $info = null;
                 logActivity('nicsk TransferDomain ' . $domain . ': transferred; lock and contacts are left to TransferSync: ' . $e->getMessage());
             }
             if ($info) {
@@ -211,7 +224,26 @@ function nicsk_RenewDomain($params)
             $info = $client->domainInfo($domain);
         }
 
-        $client->domainRenew($domain, nicsk_date($info->getDomainExpirationDate()), (int) $params['regperiod']);
+        // Checked after the restore, on the date it left: a restore whose renewal failed is renewed by
+        // the retry, a renewal whose answer was lost is not sent (and charged) again.
+        $expiry = nicsk_date($info->getDomainExpirationDate());
+        $years = max(1, min(10, (int) $params['regperiod']));
+        $stored = (string) Capsule::table('tbldomains')->where('id', (int) ($params['domainid'] ?? 0))->value('expirydate');
+        if (nicsk_alreadyRenewed($expiry, $stored, $years)) {
+            throw new RuntimeException('No renewal was sent: ' . $domain . ' already expires on ' . $expiry . ' at SK-NIC, but on '
+                . substr($stored, 0, 10) . ' in WHMCS, so this ' . $years . '-year renewal was probably done earlier and its answer lost.'
+                . ' Synchronise the domain (Sync) instead of retrying; renewing again after that adds and charges further years.');
+        }
+
+        try {
+            $client->domainRenew($domain, $expiry, $years);
+        } catch (\Exception $e) {
+            if (!nicsk_renewedAnyway($client, $domain, $expiry, $years, $e)) {
+                throw $e;
+            }
+            logActivity('nicsk RenewDomain ' . $domain . ': ' . $e->getMessage()
+                . ' The expiry date at SK-NIC has moved, so the renewal counts as done.');
+        }
 
         return ['success' => true];
     } catch (\Exception $e) {
@@ -374,14 +406,13 @@ function nicsk_SaveContactDetails($params)
         $client = nicsk_epp();
         $info = $client->domainInfo($domain);
         $details = $params['contactdetails'] ?? [];
-        $techContact = strtoupper(trim((string) ($params['TechContact'] ?? '')));
         $userId = nicsk_userId($params);
 
         $registrantId = (string) $info->getDomainRegistrant();
         $registrant = null;
         try {
             $registrant = $client->contactInfo($registrantId);
-            if (!$client->isOurs($registrant->getContactClientId()) || !nicsk_contactOwnedBy($registrantId, $userId)) {
+            if (!$client->isOurs($registrant->getContactClientId()) || !nicsk_contactEditableBy($registrantId, $userId)) {
                 $registrant = null;
             }
         } catch (eppException $e) {
@@ -404,74 +435,21 @@ function nicsk_SaveContactDetails($params)
             return ['success' => true];
         }
 
-        // Update the contacts of this WHMCS client on the domain with the details of their role. A contact
-        // used in more roles is updated once, with the data of its first role (Registrant first). A role
-        // held by a contact that is not recorded for this client (another client's, shared, or of unknown
-        // owner) is never edited: it gets a contact of this client with the same legal identity instead.
-        // The configured registrar tech contact is never changed from here.
-        $roles = ['Registrant' => [$registrantId]];
-        foreach (['admin' => 'Admin', 'tech' => 'Tech'] as $type => $role) {
-            $roles[$role] = $info->getContactIdsByType()[$type] ?? [];
+        // Everything is checked and planned before the first command that changes something.
+        [$updates, $replacements] = nicsk_planContactChanges($client, $info, $registrant, $params);
+
+        $wanted = [];
+        // Not reused: contacts about to get other data below.
+        $changing = array_map('strtoupper', array_map('strval', array_keys($updates)));
+        foreach ($replacements as $type => [$data, $ident]) {
+            $wanted[$type] = nicsk_registrantContact($data, $ident, $domain, $userId, $type, $changing);
         }
-
-        $done = [];
-        $contacts = [strtoupper($registrantId) => $registrant];
-        $wanted = []; // type => contact id of this client
-        foreach ($roles as $role => $ids) {
-            if (empty($details[$role])) {
-                continue;
-            }
-            foreach ($ids as $id) {
-                $key = strtoupper($id);
-                if ($techContact !== '' && $key === $techContact) {
-                    continue;
-                }
-
-                if (!array_key_exists($key, $contacts)) {
-                    try {
-                        $contacts[$key] = $client->contactInfo($id);
-                    } catch (eppException $e) {
-                        // Another registrar's contact (left over from a transfer) cannot be read or changed.
-                        if (!nicsk_isEppError($e, Client::AUTHORIZATION_ERROR)) {
-                            throw $e;
-                        }
-                        $contacts[$key] = null;
-                    }
-                }
-                $contact = $contacts[$key];
-                if (!$contact || !$client->isOurs($contact->getContactClientId())) {
-                    continue;
-                }
-
-                // The legal identity stays as the registry has it: sk-contact-ident-0.2 cannot change it.
-                $ident = new ContactIdent($contact->getLegalForm() ?: ContactIdent::PERS, $contact->getIdent(), false);
-                $data = nicsk_contactDataFromDetails($details[$role], $ident->isCorp());
-
-                if ($ident->isCorp() && trim($data['name']) === '') {
-                    throw new InvalidArgumentException('The company name of the ' . $role . ' contact cannot be empty.');
-                }
-                nicsk_validateContactData($data, strtolower($role));
-
-                if (nicsk_contactOwnedBy($id, $userId)) {
-                    if (isset($done[$key])) {
-                        continue;
-                    }
-                    $done[$key] = true;
-                    if (!nicsk_contactMatches($contact, $data, $ident)) {
-                        $client->contactUpdate($id, $data);
-                        nicsk_storeContact($id, $ident, $data, null);
-                    }
-                    continue;
-                }
-
-                if (!nicsk_contactMatches($contact, $data, $ident)) {
-                    $wanted[strtolower($role)] = nicsk_registrantContact($data, $ident, $domain, $userId, strtolower($role));
-                }
-            }
-        }
-
         if ($wanted) {
             nicsk_setDomainContacts($domain, $info, $wanted);
+        }
+        foreach ($updates as $id => [$data, $ident]) {
+            $client->contactUpdate((string) $id, $data);
+            nicsk_storeContact((string) $id, $ident, $data, null);
         }
 
         return ['success' => true];
@@ -557,7 +535,24 @@ function nicsk_Sync($params)
         $info = $client->domainInfo($domain);
 
         if (!$client->isOurs($info->getDomainClientId())) {
+            // The gaining registrar replaces the registrant contact. While it is still ours, a wrong
+            // Registrar ID setting is as likely, and that would mark every domain as transferred away. The
+            // registrar of the contact tells the two apart for the admin; the status is left to them.
+            $sponsor = nicsk_ourContactSponsor($client, trim((string) $info->getDomainRegistrant()));
+            if ($sponsor !== null) {
+                $registrar = trim((string) $info->getDomainClientId());
+                return ['error' => 'SK-NIC names ' . $registrar . ' as the registrar of ' . $domain . ', the module is set to '
+                    . $client->getRegistrarId() . ', but the registrant is still our contact'
+                    . ($sponsor === '' || strcasecmp($sponsor, $registrar) === 0
+                        ? ': check the Registrar ID setting, and if it is right, whether the domain was transferred away.'
+                        : ' (registrar ' . $sponsor . '): the domain was transferred away. Set its status to Transferred Away in WHMCS.')];
+            }
             return ['transferredAway' => true];
+        }
+
+        $userId = nicsk_domainUserId($params);
+        if ($userId !== null && !nicsk_domainHeldElsewhere($domain, (int) ($params['domainid'] ?? 0), $userId)) {
+            nicsk_noteSharedContacts($info, $userId);
         }
 
         $expiry = nicsk_date($info->getDomainExpirationDate());
@@ -589,6 +584,11 @@ function nicsk_TransferSync($params)
         $info = $client->domainInfo($domain);
 
         if ($client->isOurs($info->getDomainClientId())) {
+            // Ours, but not through this order: its contacts and WHMCS row belong to someone else.
+            if (nicsk_domainHeldElsewhere($domain, (int) ($params['domainid'] ?? 0), nicsk_domainUserId($params))) {
+                return ['error' => $domain . ' is ours at SK-NIC, but another WHMCS domain or client holds it: the transfer was not'
+                    . ' completed and nothing was changed. Close the other domain in WHMCS if it is out of date.'];
+            }
             // Lock and contacts of a pending (1001) transfer; nothing to do after an immediate one.
             nicsk_finishTransfer($client, $domain, $info, $params, 'TransferSync');
             return [
@@ -639,7 +639,7 @@ function nicsk_CheckAvailability($params)
     $results = new ResultsList();
 
     try {
-        $sld = strtolower(trim((string) ($params['punyCodeSearchTerm'] ?? '') ?: (string) $params['searchTerm']));
+        $sld = nicsk_asciiDomain((string) ($params['punyCodeSearchTerm'] ?? '') ?: (string) $params['searchTerm']);
         $tlds = [];
         foreach ((array) ($params['tldsToInclude'] ?? []) as $tld) {
             $tld = strtolower(ltrim($tld, '.'));

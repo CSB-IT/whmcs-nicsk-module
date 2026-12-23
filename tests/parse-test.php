@@ -46,6 +46,23 @@ $eq('child ns elsewhere refused', $throws(function () use ($p) { nicsk_childName
     && $throws(function () use ($p) { nicsk_childNameserver($p + ['nameserver' => 'example.sk']); })
     && $throws(function () use ($p) { nicsk_childNameserver($p + ['nameserver' => 'ns1.badexample.sk']); }), true);
 
+// IDN: A-labels to the registry, every form when searching tbldomains (converted by the intl extension)
+if (extension_loaded('intl')) {
+    $eq('idn domain -> A-label', nicsk_domainName(['sld' => 'Žltý-Kôň', 'tld' => '.sk']), idn_to_ascii('žltý-kôň.sk', IDNA_NONTRANSITIONAL_TO_ASCII, INTL_IDNA_VARIANT_UTS46));
+    $eq('idn nameservers, without duplicates', nicsk_nameserversFromParams(['ns1' => 'NS1.Bücher.sk.', 'ns2' => 'ns1.xn--bcher-kva.sk', 'ns3' => 'ns.example.net|192.0.2.1']), ['ns1.xn--bcher-kva.sk', 'ns.example.net']);
+    $eq('idn child ns under the domain', nicsk_childNameserver(['sld' => 'bücher', 'tld' => 'sk', 'nameserver' => 'ns1.xn--bcher-kva.sk']), 'ns1.xn--bcher-kva.sk');
+    $eq('idn forms', [nicsk_domainForms('xn--bcher-kva.sk'), nicsk_domainForms('example.sk')], [['xn--bcher-kva.sk', 'bücher.sk'], ['example.sk']]);
+} else {
+    echo "SKIP  idn: no intl extension\n";
+}
+$eq('ascii and A-label names unchanged', [nicsk_asciiDomain(' Example.SK. '), nicsk_asciiDomain('xn--bcher-kva.sk')], ['example.sk', 'xn--bcher-kva.sk']);
+
+// already renewed: registry date at least the requested years after the WHMCS date, a few days apart
+$eq('renewed: same day, a few days either way', [nicsk_alreadyRenewed('2028-01-10', '2027-01-10', 1), nicsk_alreadyRenewed('2028-01-07', '2027-01-10', 1), nicsk_alreadyRenewed('2028-01-13', '2027-01-10', 1)], [true, true, true]);
+$eq('not renewed: same or nearly the same date', [nicsk_alreadyRenewed('2027-01-10', '2027-01-10', 1), nicsk_alreadyRenewed('2027-01-14', '2027-01-10', 1), nicsk_alreadyRenewed('2027-01-10', '2027-01-14', 1)], [false, false, false]);
+$eq('2 years requested, 1 year ahead -> not renewed', [nicsk_alreadyRenewed('2028-01-10', '2027-01-10', 2), nicsk_alreadyRenewed('2029-01-10', '2027-01-10', 2)], [false, true]);
+$eq('no usable WHMCS date -> not renewed', [nicsk_alreadyRenewed('2028-01-10', '0000-00-00', 1), nicsk_alreadyRenewed('2028-01-10', '', 1)], [false, false]);
+
 // raw EPP log file
 $tmp = sys_get_temp_dir() . '/nicsk-test-' . getmypid() . '.log';
 @unlink($tmp);

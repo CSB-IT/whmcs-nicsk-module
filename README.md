@@ -59,7 +59,10 @@ CheckAvailability (EPP `domain:check`), and a client area DNSSEC page (DS record
   optional, but SK-NIC (and its web interface) asks for it; a bare year is rejected.
 
 The legal form and identifier of an existing contact cannot be changed (the extension has no update
-element). A changed identity needs a new contact and a registrant change.
+element), and a contact may be on more domains of the client. So when the name, organisation or
+identifier changes, *Contact Information* gives this domain another contact; only the address, phone and
+email are changed in place. For another registrant, change the domain's additional fields (legal form,
+company ID, birth date) first.
 
 ## CLI scripts
 
@@ -97,6 +100,8 @@ only the namespace changes):
    `Connection::connect()` builds the TLS context itself: server certificate verified, TLS 1.2+.
 8. `contact:pc` and `contact:email` are not XML-escaped → postcodes are limited to letters, digits, space and `-`,
    email addresses are validated.
+9. After a timeout the library reads 5 more times (6 × 30 s), and a late answer would be read by the next
+   command → `Client` sets the retries to 0 and closes the connection after a transport failure.
 
 ## OT&E status
 

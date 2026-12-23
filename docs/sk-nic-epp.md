@@ -49,7 +49,8 @@ layout with a *Passwords* page and a list of test accounts, neither of which exi
   `sk-contact-ident-0.2` **must** be in the login: without it, contact creation fails.
   Metaregistrar's `sknicEppConnection` (and our `Connection` subclass) does this.
 - At most 20 concurrent sessions per registrar; an idle session is closed after 300 seconds.
-  `Client` sends `<hello>` after 240 s of inactivity and reconnects if that fails.
+  `Client` sends `<hello>` after 240 s of inactivity and reconnects if that fails, or after any other
+  transport failure.
 - The server validates every command against its schemas and rejects invalid XML. The Registrar
   Console also has an EPP validation tool.
 - Transform commands are logged and visible in the Registrar Console (filter by command, object,
@@ -169,7 +170,8 @@ The queue can be switched on or off per account in the Registrar Console. SK-NIC
 | 2201 | authorization error | contact not ours: skipped on update, replaced on takeover; on domain:info in Sync: reported as an error, not as a transfer |
 | 2302 | object exists | new contact ID retried (3×); on domain create: success only if the domain is ours, has this order's registrant, was created in the last 30 minutes and no other WHMCS row holds it |
 | 2303 | object does not exist | `sync-contacts --prune` deletes the local row |
-| < 2000 from the library | transport error | `sync-contacts` stops with exit code 2 |
+| 25xx | server closes the connection | reconnect before the next command |
+| < 2000 from the library | transport error | command not repeated, reconnect before the next one; after a transfer request `domain:info` tells whether it was executed; `sync-contacts` stops with exit code 2 |
 
 ## OT&E checklist (from SK-NIC)
 

@@ -27,7 +27,6 @@ if (isset($options['help'])) {
 
 require __DIR__ . '/../../../../init.php';
 
-use NicSk\Vendor\Metaregistrar\EPP\eppException;
 use NicSk\Epp\Client;
 use NicSk\Epp\ContactIdent;
 use WHMCS\Database\Capsule;
@@ -49,9 +48,9 @@ $oneLine = function ($text) {
     return trim(preg_replace('/\s+/', ' ', (string) $text));
 };
 
-// An EPP error answer is 2000+; anything else is a transport failure every further command would hit too.
+// No EPP answer: a transport failure that every further command would hit too.
 $abortOnTransportError = function (\Throwable $e) use ($oneLine) {
-    if (!$e instanceof eppException || (int) $e->getCode() < 2000) {
+    if (Client::isTransportError($e)) {
         fwrite(STDERR, "Aborting, SK-NIC EPP is not reachable: " . $oneLine($e->getMessage()) . "\n");
         exit(2);
     }
@@ -71,10 +70,10 @@ $techContact = strtoupper(trim((string) (nicsk_settings()['TechContact'] ?? ''))
 
 $query = Capsule::table('tbldomains')
     ->where('registrar', 'nicsk')
-    ->whereIn('status', ['Active', 'Pending Transfer', 'Grace', 'Redemption'])
+    ->whereIn('status', NICSK_LIVE_STATUSES)
     ->orderBy('domain');
 if ($onlyDomain !== null) {
-    $query->where('domain', $onlyDomain);
+    $query->whereIn('domain', nicsk_domainForms($onlyDomain));
 }
 $domains = $query->get(['id', 'domain', 'userid']);
 
@@ -86,7 +85,7 @@ $owners = [];    // EPPid => WHMCS client id, or NICSK_SHARED_CONTACT when on do
 $found = [];     // EPPid => [ContactIdent, data, first domain]: written after all domains are read
 
 foreach ($domains as $row) {
-    $domain = strtolower($row->domain);
+    $domain = nicsk_asciiDomain($row->domain);
 
     try {
         $info = $client->domainInfo($domain);

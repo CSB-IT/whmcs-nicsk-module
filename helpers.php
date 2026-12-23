@@ -127,14 +127,14 @@ function nicsk_error(\Throwable $e, string $context = ''): array
 }
 
 /**
- * In the client area, refuses to act on a domain the client should not manage at the registry: the
- * WHMCS row must be this module's, Active, and the newest live row of its name (an old client's row
- * of a name that another client registered since must not reach the registry). Outside the client
- * area (admin, cron) it does nothing.
+ * Refuses to act on a domain the client should not manage at the registry: the WHMCS row must be this
+ * module's, Active, and the newest live row of its name (an old client's row of a name that another
+ * client registered since must not reach the registry). Only the admin area and the command line (cron)
+ * are exempt; the client area and every environment that is not recognised are checked.
  */
-function nicsk_assertClientMayManage(array $params): void
+function nicsk_assertClientMayManage(array $params, string $sapi = PHP_SAPI): void
 {
-    if (!defined('CLIENTAREA')) {
+    if (!defined('CLIENTAREA') && (defined('ADMINAREA') || $sapi === 'cli')) {
         return;
     }
     $row = Capsule::table('tbldomains')->where('id', (int) ($params['domainid'] ?? 0))->first(['id', 'domain', 'registrar', 'status']);
@@ -142,7 +142,7 @@ function nicsk_assertClientMayManage(array $params): void
         throw new InvalidArgumentException(nicsk_lang('nicsk_error_notmanageable', 'This domain cannot be managed now.'));
     }
     $newer = Capsule::table('tbldomains')
-        ->where('domain', $row->domain)
+        ->whereIn('domain', nicsk_domainForms($row->domain))
         ->where('id', '>', (int) $row->id)
         ->whereNotIn('status', ['Cancelled', 'Transferred Away', 'Fraud'])
         ->exists();
@@ -156,7 +156,7 @@ function nicsk_assertClientMayManage(array $params): void
  */
 function nicsk_childNameserver(array $params): string
 {
-    $host = strtolower(rtrim(trim((string) ($params['nameserver'] ?? '')), '.'));
+    $host = nicsk_asciiDomain((string) ($params['nameserver'] ?? ''));
     $domain = nicsk_domainName($params);
     if ($host === $domain || substr($host, -strlen('.' . $domain)) !== '.' . $domain) {
         throw new InvalidArgumentException('The nameserver ' . $host . ' is not under ' . $domain . '.');
@@ -165,16 +165,71 @@ function nicsk_childNameserver(array $params): string
 }
 
 /**
- * The domain name of the WHMCS params, lower-case ASCII.
+ * The domain name of the WHMCS params, lower-case ASCII (an IDN as its A-label).
  */
 function nicsk_domainName(array $params): string
 {
-    return strtolower($params['sld'] . '.' . ltrim($params['tld'], '.'));
+    return nicsk_asciiDomain($params['sld'] . '.' . ltrim($params['tld'], '.'));
+}
+
+/**
+ * A host or domain name in lower-case ASCII, an IDN as its A-label. A name that cannot be converted
+ * is returned as it is; the registry refuses it.
+ */
+function nicsk_asciiDomain(string $name): string
+{
+    $name = rtrim(trim($name), '.');
+    if (preg_match('/[^\x20-\x7e]/', $name) && function_exists('idn_to_ascii')) {
+        $ascii = idn_to_ascii($name, IDNA_NONTRANSITIONAL_TO_ASCII, INTL_IDNA_VARIANT_UTS46);
+        if ($ascii !== false) {
+            $name = $ascii;
+        }
+    }
+    return strtolower($name);
+}
+
+/**
+ * The forms tbldomains may hold a name in: as given, the A-label and the Unicode form.
+ *
+ * @return string[]
+ */
+function nicsk_domainForms(string $name): array
+{
+    $ascii = nicsk_asciiDomain($name);
+    $forms = [$name, $ascii];
+    if (strpos($ascii, 'xn--') !== false && function_exists('idn_to_utf8')) {
+        $unicode = idn_to_utf8($ascii, IDNA_NONTRANSITIONAL_TO_UNICODE, INTL_IDNA_VARIANT_UTS46);
+        if ($unicode !== false) {
+            $forms[] = $unicode;
+        }
+    }
+    return array_values(array_unique($forms));
 }
 
 function nicsk_isEppError(\Throwable $e, int $code): bool
 {
     return $e instanceof eppException && (int) $e->getCode() === $code;
+}
+
+/**
+ * The registrar id SK-NIC has on a contact of ours, decided without the Registrar ID setting: a contact
+ * is ours if SK-NIC shows it to us (contact:info of another registrar's contact is refused with 2201)
+ * or the module recorded it. '' for a recorded one that cannot be read, null when it is not ours.
+ */
+function nicsk_ourContactSponsor(Client $client, string $eppId): ?string
+{
+    if ($eppId === '') {
+        return null;
+    }
+    try {
+        return trim((string) $client->contactInfo($eppId)->getContactClientId());
+    } catch (eppException $e) {
+        if (!nicsk_isEppError($e, Client::AUTHORIZATION_ERROR) && !nicsk_isEppError($e, Client::OBJECT_DOES_NOT_EXIST)) {
+            throw $e;
+        }
+    }
+    nicsk_ensureContactsTable();
+    return Capsule::table('mod_nicsk_contacts')->where('EPPid', $eppId)->exists() ? '' : null;
 }
 
 /**
@@ -189,6 +244,94 @@ function nicsk_date($value): string
         throw new RuntimeException('Invalid date from the registry: ' . $value);
     }
     return gmdate('Y-m-d', $time);
+}
+
+/**
+ * How far the WHMCS expiry date may be ahead of the registry's in nicsk_alreadyRenewed().
+ */
+const NICSK_RENEW_TOLERANCE_DAYS = 14;
+
+/**
+ * Whether the registry expiry date is already $years later than the one WHMCS has: an earlier renewal
+ * was executed, but its answer was lost, so WHMCS never moved its own date.
+ *
+ * @param string $registryExpiry YYYY-MM-DD
+ * @param string $storedExpiry   tbldomains.expirydate; false is returned when it is not a real date
+ */
+function nicsk_alreadyRenewed(string $registryExpiry, string $storedExpiry, int $years): bool
+{
+    if (!preg_match('/^([1-9]\d{3}-\d{2}-\d{2})/', $storedExpiry, $m)) {
+        return false;
+    }
+    $renewed = strtotime($m[1] . ' 00:00:00 UTC +' . $years . ' years -' . NICSK_RENEW_TOLERANCE_DAYS . ' days');
+    return $renewed !== false && strtotime($registryExpiry . ' 00:00:00 UTC') >= $renewed;
+}
+
+/**
+ * After a failed renewal: whether it was executed all the same and only its answer was lost. Asked at
+ * once, because after a Sync the WHMCS date no longer shows it (see nicsk_alreadyRenewed()). An EPP
+ * error result means that it was not executed.
+ *
+ * @param string $expiry the registry expiry date before the renewal, YYYY-MM-DD
+ * @throws RuntimeException when there was no answer and the renewal is not visible (it may still be
+ *                          executed) or SK-NIC cannot be asked, so that nobody retries blindly
+ */
+function nicsk_renewedAnyway(Client $client, string $domain, string $expiry, int $years, \Throwable $error): bool
+{
+    if (!Client::isTransportError($error)) {
+        return false;
+    }
+    try {
+        $now = nicsk_date($client->domainInfo($domain)->getDomainExpirationDate());
+        if (nicsk_alreadyRenewed($now, $expiry, $years)) {
+            return true;
+        }
+        $state = 'SK-NIC still shows the old expiry date of ' . $domain . ' (' . $now . ')';
+    } catch (\Exception $e) {
+        $state = 'It is unknown whether SK-NIC renewed ' . $domain . ' (it expired on ' . $expiry . ' before)';
+    }
+    throw new RuntimeException($error->getMessage() . ' ' . $state
+        . ': check its expiry date at SK-NIC before retrying, a second renewal is charged again.', 0, $error);
+}
+
+/**
+ * How long after the transfer date a repeated transfer request still counts as the same transfer.
+ */
+const NICSK_TRANSFER_RETRY_DAYS = 7;
+
+/**
+ * After a failed transfer request: the domain:info if the transfer has gone through or is pending
+ * after all (a lost answer, or a retry of such a request), else null.
+ *
+ * Never for a refused auth code, nor for a domain that another WHMCS row or client holds. A domain
+ * that is ours must also have been transferred recently: otherwise ordering the transfer of any domain
+ * already with us would hand it to the orderer, whatever the auth code. That goes for a transport error
+ * too: the connection may have failed before the request was sent.
+ */
+function nicsk_transferDoneAnyway(Client $client, string $domain, array $params, \Throwable $error): ?InfoDomainResponse
+{
+    if (nicsk_isEppError($error, Client::AUTHORIZATION_ERROR) || nicsk_isEppError($error, Client::INVALID_AUTH_CODE)) {
+        return null;
+    }
+    try {
+        $info = $client->domainInfo($domain);
+    } catch (\Exception $e) {
+        return null;
+    }
+    $ours = $client->isOurs($info->getDomainClientId());
+    if (!$ours && !$info->hasStatus('pendingTransfer')) {
+        return null;
+    }
+    if (nicsk_domainHeldElsewhere($domain, (int) ($params['domainid'] ?? 0), nicsk_domainUserId($params))) {
+        return null;
+    }
+    if ($ours) {
+        $transferred = strtotime((string) $info->getDomainTransferDate());
+        if ($transferred === false || time() - $transferred > NICSK_TRANSFER_RETRY_DAYS * 86400) {
+            return null;
+        }
+    }
+    return $info;
 }
 
 /**
@@ -218,6 +361,19 @@ function nicsk_identFromParams(array $params): ContactIdent
         if ($company === '') {
             throw new InvalidArgumentException('A company registrant needs a company name.');
         }
+    }
+
+    return nicsk_identFromFields($fields);
+}
+
+/**
+ * The same from the additional domain fields alone, without looking at the client's company name.
+ */
+function nicsk_identFromFields(array $fields): ContactIdent
+{
+    $legalForm = (string) ($fields['legalForm'] ?? '');
+
+    if ($legalForm === 'Company') {
         return new ContactIdent(ContactIdent::CORP, (string) ($fields['corpIdent'] ?? ''));
     }
 
@@ -332,15 +488,10 @@ function nicsk_validateContactData(array $data, string $role): void
  */
 function nicsk_contactMatches(InfoContactResponse $contact, array $data, ContactIdent $ident): bool
 {
-    $normalize = function ($value) {
-        $value = InfoContactResponse::decode($value);
-        return mb_convert_case(trim(preg_replace('/\s+/u', ' ', $value)), MB_CASE_LOWER, 'UTF-8');
-    };
-
     if ($contact->getLegalForm() !== null && $contact->getLegalForm() !== $ident->getLegalForm()) {
         return false;
     }
-    if ($normalize($contact->getIdent()) !== $normalize($ident->getIdent())) {
+    if (!nicsk_sameText($contact->getIdent(), $ident->getIdent())) {
         return false;
     }
 
@@ -355,12 +506,148 @@ function nicsk_contactMatches(InfoContactResponse $contact, array $data, Contact
         [$contact->getContactEmail(), $data['email']],
     ];
     foreach ($pairs as [$registry, $whmcs]) {
-        if ($normalize($registry) !== $normalize($whmcs)) {
+        if (!nicsk_sameText($registry, $whmcs)) {
             return false;
         }
     }
 
     return true;
+}
+
+/**
+ * Whether two values are equal apart from case and whitespace.
+ */
+function nicsk_sameText($a, $b): bool
+{
+    $normalize = function ($value) {
+        $value = InfoContactResponse::decode($value);
+        return mb_convert_case(trim(preg_replace('/\s+/u', ' ', $value)), MB_CASE_LOWER, 'UTF-8');
+    };
+    return $normalize($a) === $normalize($b);
+}
+
+/**
+ * The name that identifies a registry contact: the company of a CORP contact, else the person.
+ */
+function nicsk_contactName(InfoContactResponse $contact, bool $isCorp): string
+{
+    return ($isCorp ? $contact->getDecodedCompanyname() : '') ?: $contact->getDecodedName();
+}
+
+/**
+ * Works out what Save Contact Details has to send, without sending anything.
+ *
+ * Only the address, phone and email of a contact are ever changed in place, and only if the contact is
+ * this client's alone (nicsk_contactEditableBy()). A changed name, organisation, legal form or
+ * identifier is another person or company: that role gets another contact, on this domain only. The
+ * same goes for a role that was changed to other data than an earlier role keeping the same contact; a
+ * role left as it was keeps the contact and so follows an earlier role's change of its address.
+ *
+ * The registrant's legal form and identifier come from the additional domain fields. Those describe
+ * nobody else, so an admin or tech contact renamed to someone other than the registrant gets no
+ * identifier rather than that of the previous person.
+ *
+ * @return array{0: array<string, array>, 1: array<string, array>} contact id => [data, ident] to update
+ *         in place, and registrant/admin/tech => [data, ident] that need another contact
+ */
+function nicsk_planContactChanges(Client $client, InfoDomainResponse $info, InfoContactResponse $registrant, array $params): array
+{
+    $details = $params['contactdetails'] ?? [];
+    $techContact = strtoupper(trim((string) ($params['TechContact'] ?? '')));
+    $userId = nicsk_userId($params);
+
+    $registrantKey = strtoupper((string) $info->getDomainRegistrant());
+    $registrantIdent = new ContactIdent($registrant->getLegalForm() ?: ContactIdent::PERS, $registrant->getIdent(), false);
+    $registrantName = nicsk_contactName($registrant, $registrantIdent->isCorp());
+
+    // The contact shown on the contact details page is the first one of its role.
+    $roles = [
+        'Registrant' => (string) $info->getDomainRegistrant(),
+        'Admin' => $info->getContactIdsByType()['admin'][0] ?? '',
+        'Tech' => $info->getContactIdsByType()['tech'][0] ?? '',
+    ];
+
+    $contacts = [$registrantKey => $registrant];
+    $kept = []; // contact id => the data it has after this save, set by the first role that keeps it
+    $updates = [];
+    $replacements = [];
+
+    foreach ($roles as $role => $id) {
+        $key = strtoupper($id);
+        // The configured registrar tech contact is never changed from here.
+        if ($id === '' || empty($details[$role]) || ($techContact !== '' && $key === $techContact)) {
+            continue;
+        }
+
+        if (!array_key_exists($key, $contacts)) {
+            try {
+                $contacts[$key] = $client->contactInfo($id);
+            } catch (eppException $e) {
+                // Another registrar's contact (left over from a transfer) cannot be read or changed.
+                if (!nicsk_isEppError($e, Client::AUTHORIZATION_ERROR)) {
+                    throw $e;
+                }
+                $contacts[$key] = null;
+            }
+        }
+        $contact = $contacts[$key];
+        if (!$contact || !$client->isOurs($contact->getContactClientId())) {
+            continue;
+        }
+
+        $current = new ContactIdent($contact->getLegalForm() ?: ContactIdent::PERS, $contact->getIdent(), false);
+        $sameName = function (ContactIdent $ident) use ($contact, $details, $role) {
+            return nicsk_sameText(nicsk_contactName($contact, $ident->isCorp()), nicsk_contactDataFromDetails($details[$role], $ident->isCorp())['name']);
+        };
+
+        if ($role === 'Registrant') {
+            try {
+                $ident = nicsk_identFromFields($params['additionalfields'] ?? []);
+            } catch (InvalidArgumentException $e) {
+                // Fields missing or invalid: enough for a new address, not for another name.
+                if (!$sameName($current)) {
+                    throw $e;
+                }
+                $ident = $current;
+            }
+            $registrantIdent = $ident;
+            $registrantName = nicsk_contactDataFromDetails($details[$role], $ident->isCorp())['name'];
+        } else {
+            $isRegistrant = nicsk_sameText(nicsk_contactDataFromDetails($details[$role], $registrantIdent->isCorp())['name'], $registrantName);
+            if ($isRegistrant && ($key === $registrantKey || !$sameName($current))) {
+                $ident = $registrantIdent;
+            } elseif ($sameName($current)) {
+                $ident = $current;
+            } else {
+                $ident = new ContactIdent($current->getLegalForm(), null, false);
+            }
+        }
+
+        $data = nicsk_contactDataFromDetails($details[$role], $ident->isCorp());
+        if ($ident->isCorp() && trim($data['name']) === '') {
+            throw new InvalidArgumentException('The company name of the ' . $role . ' contact cannot be empty.');
+        }
+        nicsk_validateContactData($data, strtolower($role));
+
+        $sameIdentity = $ident->getLegalForm() === $current->getLegalForm()
+            && nicsk_sameText($ident->getIdent(), $current->getIdent()) && $sameName($ident);
+
+        if ($sameIdentity && nicsk_contactMatches($contact, $data, $ident)) {
+            // Left as the registry has it: keeps the contact, and follows an earlier role's update of it.
+            $kept[$key] = $kept[$key] ?? $data;
+        } elseif ($sameIdentity && ($kept[$key] ?? null) === $data) {
+            // The same new data as an earlier role: covered by that update.
+            continue;
+        } elseif ($sameIdentity && !isset($kept[$key]) && nicsk_contactEditableBy($id, $userId)) {
+            $kept[$key] = $data;
+            // contact:update sends the whole postal info: the name and organisation as the registry has them.
+            $updates[$id] = [['name' => $contact->getDecodedName(), 'org' => $contact->getDecodedCompanyname()] + $data, $current];
+        } else {
+            $replacements[strtolower($role)] = [$data, $ident];
+        }
+    }
+
+    return [$updates, $replacements];
 }
 
 /**
@@ -442,6 +729,59 @@ function nicsk_contactOwnedBy(string $eppId, ?int $userId): bool
 }
 
 /**
+ * Whether this client's changes may be written into a contact of ours: it is recorded for exactly this
+ * client, and the domain it was created for is not another WHMCS client's now (moved since). Domains
+ * that reused the contact and were moved are found by Sync, see nicsk_noteSharedContacts().
+ */
+function nicsk_contactEditableBy(string $eppId, ?int $userId): bool
+{
+    if (!nicsk_contactOwnedBy($eppId, $userId)) {
+        return false;
+    }
+    $domain = (string) Capsule::table('mod_nicsk_contacts')->where('EPPid', $eppId)->value('domain');
+    return $domain === '' || !Capsule::table('tbldomains')
+        ->where('registrar', 'nicsk')
+        ->whereIn('domain', nicsk_domainForms($domain))
+        ->whereIn('status', NICSK_LIVE_STATUSES)
+        ->where('userid', '!=', $userId)
+        ->exists();
+}
+
+/**
+ * Marks the contacts of a domain that are recorded for another WHMCS client as shared. Run by Sync, so
+ * a domain moved to another client stops the previous client from changing its contacts in place
+ * (EPP cannot tell which domains use a contact).
+ */
+function nicsk_noteSharedContacts(InfoDomainResponse $info, int $userId): void
+{
+    $ids = [(string) $info->getDomainRegistrant()];
+    foreach ($info->getContactIdsByType() as $typeIds) {
+        $ids = array_merge($ids, $typeIds);
+    }
+    foreach (array_unique(array_filter($ids)) as $id) {
+        $owner = nicsk_contactOwner($id);
+        if ($owner !== null && $owner !== NICSK_SHARED_CONTACT && $owner !== $userId) {
+            Capsule::table('mod_nicsk_contacts')->where('EPPid', $id)
+                ->update(['userid' => NICSK_SHARED_CONTACT, 'updated_at' => date('Y-m-d H:i:s')]);
+        }
+    }
+}
+
+/**
+ * The WHMCS client of the domain: from the params, else from its tbldomains row (TransferSync and Sync
+ * may be called with the domain fields only).
+ */
+function nicsk_domainUserId(array $params): ?int
+{
+    $userId = nicsk_userId($params)
+        ?? (int) Capsule::table('tbldomains')->where('id', (int) ($params['domainid'] ?? 0))->value('userid');
+    return $userId > 0 ? $userId : null;
+}
+
+/** tbldomains.status values of a domain that is live at the registry */
+const NICSK_LIVE_STATUSES = ['Active', 'Pending Transfer', 'Grace', 'Redemption'];
+
+/**
  * Whether WHMCS has $domain (registrar nicsk, not cancelled / expired) for another client or as
  * another domain row than $domainId.
  */
@@ -449,8 +789,8 @@ function nicsk_domainHeldElsewhere(string $domain, int $domainId, ?int $userId):
 {
     return Capsule::table('tbldomains')
         ->where('registrar', 'nicsk')
-        ->where('domain', $domain)
-        ->whereIn('status', ['Active', 'Pending Transfer', 'Grace', 'Redemption'])
+        ->whereIn('domain', nicsk_domainForms($domain))
+        ->whereIn('status', NICSK_LIVE_STATUSES)
         ->where(function ($query) use ($domainId, $userId) {
             $query->where('id', '!=', $domainId)->orWhere('userid', '!=', (int) $userId);
         })
@@ -494,7 +834,7 @@ function nicsk_storeContact(string $eppId, ContactIdent $ident, array $data, ?st
  *
  * @param int|null $userId the WHMCS client; null: no reuse, always a new contact
  */
-function nicsk_registrantContact(array $data, ContactIdent $ident, string $domain, ?int $userId, string $role = 'registrant'): string
+function nicsk_registrantContact(array $data, ContactIdent $ident, string $domain, ?int $userId, string $role = 'registrant', array $notThese = []): string
 {
     $client = nicsk_epp();
 
@@ -512,7 +852,7 @@ function nicsk_registrantContact(array $data, ContactIdent $ident, string $domai
         ->get(['EPPid', 'ident']);
 
     foreach ($candidates as $candidate) {
-        if ((string) $candidate->ident !== (string) $ident->getIdent()) {
+        if ((string) $candidate->ident !== (string) $ident->getIdent() || in_array(strtoupper($candidate->EPPid), $notThese, true)) {
             continue;
         }
         try {
@@ -736,7 +1076,7 @@ function nicsk_lockNewDomain(Client $client, string $domain, ?InfoDomainResponse
 }
 
 /**
- * Nameserver hostnames from the WHMCS params (ns1..ns5), lower-case, without duplicates.
+ * Nameserver hostnames from the WHMCS params (ns1..ns5), lower-case ASCII, without duplicates.
  *
  * @return string[]
  */
@@ -744,8 +1084,7 @@ function nicsk_nameserversFromParams(array $params): array
 {
     $nameservers = [];
     for ($i = 1; $i <= 5; $i++) {
-        $host = strtolower(trim(explode('|', (string) ($params['ns' . $i] ?? ''))[0]));
-        $host = rtrim($host, '.');
+        $host = nicsk_asciiDomain(explode('|', (string) ($params['ns' . $i] ?? ''))[0]);
         if ($host !== '' && !in_array($host, $nameservers, true)) {
             $nameservers[] = $host;
         }

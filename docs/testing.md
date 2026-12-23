@@ -12,17 +12,21 @@ php tests/tls-test.php
 - `parse-test.php` tests the helpers and client rules that need no server: `ssl://` / `tls://` hosts
   only, the module log redaction (`Client::redact()`: authInfo codes, passwords, birth dates), the
   postcode / email restrictions, contact data, child nameserver names and the raw EPP log file rules
-  (absolute, outside the WHMCS tree, mode 0600).
+  (absolute, outside the WHMCS tree, mode 0600), IDN names, and the date comparison that recognises an
+  already executed renewal.
 - `module-test.php` runs the WHMCS functions against a fake EPP client (`tests/fake-client.php`,
   SK-NIC-style frames with the `sk-contact-ident` extension) and WHMCS stand-ins
-  (`tests/whmcs-stubs.php`): contact saving (update in place only for the client's own contact;
-  another, shared or unknown client's contact is never edited, its role gets a contact of this
-  client; takeover of a foreign registrant; registrar tech contact kept; invalid email refused),
+  (`tests/whmcs-stubs.php`): contact saving (only address, phone and email in place, and only for the
+  client's own contact; another name or identifier gets another contact on this domain only; a contact
+  of another, shared or unknown client, or on a domain moved to another client, is never edited;
+  takeover of a foreign registrant; registrar tech contact kept; invalid email refused),
   transfers (registrar lock and contact takeover at once on 1000, by TransferSync on 1001, also
-  with domain-only params read from WHMCS; a failed takeover only logged),
+  with domain-only params read from WHMCS; a failed takeover only logged; lost answers and retries;
+  domains held by another client), renewal (a lost answer is not renewed twice, also after a restore),
+  the session (one `<hello>` when idle, new connection after a transport failure),
   registration (double-call guard, contacts reused per client only, "object exists" accepted only
-  for this order's fresh domain that no other WHMCS row holds), Sync (2201 is an error, not a
-  transfer), module log redaction, and in
+  for this order's fresh domain that no other WHMCS row holds), Sync (2201 and a wrong
+  Registrar ID are errors, not transfers), module log redaction, and in
   a separate process with `CLIENTAREA` defined: the management check, child nameservers outside the
   domain and the generic error message.
 - `sync-test.php` runs `bin/sync-contacts.php` in a temporary WHMCS tree with a fake `init.php`:
@@ -111,9 +115,11 @@ In a development WHMCS with the module in *Test environment* mode:
 - [ ] a second registration with the same registrant reuses the contact (no new ID in the log);
       the same registrant data ordered by another client gets a new contact
 - [ ] change nameservers; register, modify, delete a child nameserver
-- [ ] change contact details (company and individual): all roles the same → `contact:update`; only the
-      registrant different → the client's contact is updated with the registrant data; a contact of
-      another client or of unknown owner → new contact of this client
+- [ ] change contact details (company and individual): another address → `contact:update`; another name
+      (after changing the additional fields) → new contact and registrant change on this domain only; a
+      contact of another client or of unknown owner → new contact of this client
+- [ ] rename only the admin contact → new contact without identifier; does production accept it?
+- [ ] with a wrong *Registrar ID* setting, domain sync reports errors and changes no status
 - [ ] as a client, on a domain row that is not Active: changing nameservers is refused with the
       generic *cannot be managed* message
 - [ ] registrar lock on/off, *Get EPP Code*
@@ -158,6 +164,6 @@ Still open:
 |---|---|---|
 | Does `renew` alone bring back a domain in redemption? | restore, then renew | manual test |
 | Does the server certificate of `epp.ote.sk-nic.sk` / `epp.sk-nic.sk` verify against the system CA store with the module's own TLS context? | expected (the earlier connections ran with verification off) | next smoke test run; `certificate verify failed` → CA store / chain |
-| Is the `CLIENTAREA` constant defined on client area module calls (management check, generic errors)? | checks run only when it is defined | change nameservers as a client on a non-Active domain row |
+| Is the `CLIENTAREA` constant defined on client area module calls (management check, generic errors)? | the management check runs unless `ADMINAREA` or the command line is recognised; the generic errors only when `CLIENTAREA` is defined | change nameservers as a client on a non-Active domain row |
 | Does the WHMCS Smarty accept `nofilter` in `dnssec.tpl`? | expected (Smarty 3.1) | open the DNSSEC page |
 | Transfer between two registrars end to end | not run | transfer step with a second account |
