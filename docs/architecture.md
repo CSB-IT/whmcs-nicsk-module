@@ -157,7 +157,7 @@ sent is therefore decided per role, and checked completely before the first chan
 - **Registration**: an "object exists" answer counts as success only for a domain of ours with this
   order's registrant, created in the last 30 minutes, that no other WHMCS row or client holds.
 - **Transfer**: a failed request counts as success only if the domain is pending or ours afterwards, no
-  other live WHMCS row or client holds it, and the auth code was not refused; a
+  other WHMCS row or client holds it (not even a Pending or Expired one), and the auth code was not refused; a
   domain of ours must also have a transfer date in the last 7 days, whatever the error was, so a domain
   already with us cannot be ordered away. TransferSync does not take over a
   domain that another live row or client holds.

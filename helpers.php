@@ -144,7 +144,7 @@ function nicsk_assertClientMayManage(array $params, string $sapi = PHP_SAPI): vo
     $newer = Capsule::table('tbldomains')
         ->whereIn('domain', nicsk_domainForms($row->domain))
         ->where('id', '>', (int) $row->id)
-        ->whereNotIn('status', ['Cancelled', 'Transferred Away', 'Fraud'])
+        ->whereNotIn('status', NICSK_CLOSED_STATUSES)
         ->exists();
     if ($newer) {
         throw new InvalidArgumentException(nicsk_lang('nicsk_error_notmanageable', 'This domain cannot be managed now.'));
@@ -322,7 +322,8 @@ function nicsk_transferDoneAnyway(Client $client, string $domain, array $params,
     if (!$ours && !$info->hasStatus('pendingTransfer')) {
         return null;
     }
-    if (nicsk_domainHeldElsewhere($domain, (int) ($params['domainid'] ?? 0), nicsk_domainUserId($params))) {
+    // Pending rows count too: the transfer may be another client's order whose answer was lost.
+    if (nicsk_domainHeldElsewhere($domain, (int) ($params['domainid'] ?? 0), nicsk_domainUserId($params), true)) {
         return null;
     }
     if ($ours) {
@@ -781,16 +782,22 @@ function nicsk_domainUserId(array $params): ?int
 /** tbldomains.status values of a domain that is live at the registry */
 const NICSK_LIVE_STATUSES = ['Active', 'Pending Transfer', 'Grace', 'Redemption'];
 
+/** tbldomains.status values of a domain row that is over for good */
+const NICSK_CLOSED_STATUSES = ['Cancelled', 'Transferred Away', 'Fraud'];
+
 /**
  * Whether WHMCS has $domain (registrar nicsk, not cancelled / expired) for another client or as
  * another domain row than $domainId.
+ *
+ * @param bool $anyOpen also count rows that are not live but not closed either (Pending, Expired)
  */
-function nicsk_domainHeldElsewhere(string $domain, int $domainId, ?int $userId): bool
+function nicsk_domainHeldElsewhere(string $domain, int $domainId, ?int $userId, bool $anyOpen = false): bool
 {
-    return Capsule::table('tbldomains')
+    $rows = Capsule::table('tbldomains')
         ->where('registrar', 'nicsk')
-        ->whereIn('domain', nicsk_domainForms($domain))
-        ->whereIn('status', NICSK_LIVE_STATUSES)
+        ->whereIn('domain', nicsk_domainForms($domain));
+    $rows = $anyOpen ? $rows->whereNotIn('status', NICSK_CLOSED_STATUSES) : $rows->whereIn('status', NICSK_LIVE_STATUSES);
+    return $rows
         ->where(function ($query) use ($domainId, $userId) {
             $query->where('id', '!=', $domainId)->orWhere('userid', '!=', (int) $userId);
         })

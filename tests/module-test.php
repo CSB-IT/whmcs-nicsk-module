@@ -346,6 +346,7 @@ foreach ([
     '2106, ours, never transferred' => [new eppException('Not eligible for transfer', 2106), $ours, null, false],
     '2202 wrong auth code, ours' => [new eppException('Invalid authorization information', 2202), ['trDate' => $ago(0.05)] + $ours, null, false],
     'answer lost, ours, but another client holds it' => [$lost, ['trDate' => $ago(0)] + $ours, $other, false],
+    '2106, ours since, by another client\'s pending order' => [new eppException('Not eligible for transfer', 2106), ['trDate' => $ago(0.05)] + $ours, ['status' => 'Pending'] + $other, false],
 ] as $label => [$error, $state, $row, $wantOk]) {
     $c = $fresh();
     $c->transferError = $error;
