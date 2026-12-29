@@ -36,7 +36,7 @@ Requires PHP 8.2 or later, as WHMCS itself: 8.2 or 8.3 for WHMCS 8.13, 8.3 or 8.
    include ROOTDIR . '/modules/registrars/nicsk/additionaldomainfields.inc.php';
    ```
 5. Language strings: include `lang/<language>.inc.php` from `[WHMCS]/lang/overrides/<language>.php`
-   (english, hungarian, german, slovenian). Each language needs its own include: WHMCS does not fall
+   (english, hungarian, german, slovenian, spanish). Each language needs its own include: WHMCS does not fall
    back to the override of another language, and the module then shows its built-in English texts.
 6. Web access: the module folder carries a deny-all `.htaccess` for Apache (only `logo.png` is
    served), and `docs/`, `bin/`, `certs/` and `tests/` their own. On nginx, include
