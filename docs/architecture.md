@@ -26,7 +26,7 @@ helpers.php                     WHMCS glue: settings, client factory, contact da
 additionaldomainfields.inc.php  .sk / .org.sk fields: legal form, company ID, birth date
 dnssec.tpl                      client area DNSSEC page
 logo.png                        125x40 module logo for the WHMCS admin (source: docs/assets/logo-wide.svg)
-lang/*.inc.php                  english, hungarian, german, slovenian, spanish, polish strings
+lang/*.inc.php                  english, hungarian, german, slovenian, spanish, polish, czech strings
 lib/NicSk/Epp/
   Client.php                    session handling and one method per EPP command
   Connection.php                sknicEppConnection + corrected response mapping

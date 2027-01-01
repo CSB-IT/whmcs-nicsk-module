@@ -27,7 +27,7 @@ $placeholders = function (string $text): array {
 $english = $load($root . '/lang/english.inc.php');
 $files = glob($root . '/lang/*.inc.php');
 $names = array_map(function ($file) { return basename($file, '.inc.php'); }, $files);
-$check('english, german, hungarian, slovenian, spanish and polish exist', array_diff(['english', 'german', 'hungarian', 'slovenian', 'spanish', 'polish'], $names));
+$check('english, german, hungarian, slovenian, spanish, polish and czech exist', array_diff(['english', 'german', 'hungarian', 'slovenian', 'spanish', 'polish', 'czech'], $names));
 
 foreach ($files as $i => $file) {
     $strings = $load($file);
